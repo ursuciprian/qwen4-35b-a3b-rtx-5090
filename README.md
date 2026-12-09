@@ -60,7 +60,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2
 ./scripts/build-sm120.sh
 ```
 
-This downloads Zig `0.17.0`, clones upstream TensorFold `v0.1.3`, applies the full `qwen4-base` -> `carbon-v1..v4` -> `carbon-v5-rtx` patch stack, and compiles `.build-rtx5090/tensorfold/zig-out-sm120/native/bin/tensorfold-native` (`~158 MB`, links only `libc.so.6`).
+This downloads Zig `0.17.0`, clones upstream TensorFold (`ashhart/TensorFold` @ `c05d9ff3`), applies the full `qwen4-base` -> `carbon-v1..v4` -> `carbon-v5-rtx` patch stack, and compiles `.build-rtx5090/tensorfold/zig-out-sm120/native/bin/tensorfold-native` (`~158 MB`, links only `libc.so.6`).
 
 > **Tip:** If you already have CUDA `13.2+` `nvcc` installed locally on bare-metal Linux, run `USE_DOCKER=0 ./scripts/build-sm120.sh`.
 
@@ -146,4 +146,4 @@ docker run -d --name grafana-alloy --restart unless-stopped --network host \
 
 ## License & Attribution
 
-See [LICENSE](LICENSE), [NOTICE](NOTICE), and [VERSIONS.md](VERSIONS.md). Built on top of [`dbarman/tensorfold`](https://github.com/dbarman/tensorfold) and the [`qwen4-35b-a3b-dgx-spark`](https://github.com/ursuciprian/qwen4-35b-a3b-dgx-spark) `carbon-v1..v4` patch stack.
+See [LICENSE](LICENSE), [NOTICE](NOTICE), and [VERSIONS.md](VERSIONS.md). Built on top of [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) (`1.3.8`) and the [`qwen4-35b-a3b-dgx-spark`](https://github.com/ursuciprian/qwen4-35b-a3b-dgx-spark) `carbon-v1..v4` patch stack.

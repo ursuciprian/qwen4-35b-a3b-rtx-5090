@@ -2,7 +2,7 @@
 
 | Component | Version / Revision | Source |
 |---|---|---|
-| Base Engine | TensorFold `v0.1.3` + `qwen4-base` + `carbon-v1..v4` (`2135bbf43`) | [dbarman/tensorfold](https://github.com/dbarman/tensorfold) / [qwen4-35b-a3b-dgx-spark](https://github.com/ursuciprian/qwen4-35b-a3b-dgx-spark) |
+| Base Engine | `ashhart/TensorFold` `1.3.8` (`c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0`) + `qwen4-base` + `carbon-v1..v4` (`2135bbf43`) | [ashhart/TensorFold](https://github.com/ashhart/TensorFold) / [qwen4-35b-a3b-dgx-spark](https://github.com/ursuciprian/qwen4-35b-a3b-dgx-spark) |
 | RTX 5090 Patch Stack | `carbon-v5-rtx` (`0001-carbon-v5-rtx-sm120.patch`, 8 files, `+123/-15` lines) | `patches/carbon-v5-rtx/` |
 | Target Architecture | `x86_64-linux`, NVIDIA Blackwell `sm_120a` (`-Dsm=120 -Dnative-fp-decode=true -Dflashnext-shape=a3b`) | Built with Zig `0.17.0` + `nvcc 13.2.86` |
 | Model Checkpoint | `RadixArk/Qwen4-35B-A3B-NVFP4` @ `7d83fac3c8f038eebf69d6373e332853fb5001a7` (`47.0 GB` on disk; `~22.8–23.5 GiB` VRAM with `DENSE_Q8=4`) | [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) |

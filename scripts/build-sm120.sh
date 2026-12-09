@@ -6,8 +6,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${WORK_DIR:-$REPO_ROOT/.build-rtx5090}"
-TF_REPO="${TF_REPO:-https://github.com/dbarman/tensorfold.git}"
-TF_REF="${TF_REF:-v0.1.3}"
+TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
+TF_REF="${TF_REF:-c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0}"
 ZIG_VER="${ZIG_VER:-0.17.0}"
 CUDA_IMAGE="${CUDA_IMAGE:-nvidia/cuda:13.2.0-devel-ubuntu24.04}"
 USE_DOCKER="${USE_DOCKER:-1}"
@@ -27,9 +27,9 @@ fi
 TF_SRC="$WORK_DIR/tensorfold"
 if [[ ! -d "$TF_SRC/.git" ]]; then
   echo "==> Cloning TensorFold (${TF_REF})..."
-  git clone --depth 1 --branch "$TF_REF" "$TF_REPO" "$TF_SRC"
+  git clone "$TF_REPO" "$TF_SRC"
   cd "$TF_SRC"
-  git checkout -b carbon-v5-rtx
+  git checkout -b carbon-v5-rtx "$TF_REF"
 
   apply_dir() {
     local d="$1"

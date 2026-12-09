@@ -1,6 +1,6 @@
 # TensorFold Patch Stack (`carbon-v5-rtx`)
 
-All patches apply cleanly in order on top of upstream [`dbarman/tensorfold`](https://github.com/dbarman/tensorfold) `v0.1.3`.
+All patches apply cleanly in order on top of upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) `1.3.8` (`c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0`).
 
 ## Application Order
 
