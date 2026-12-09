@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build TensorFold carbon-v5-rtx natively for RTX 5090 (x86_64 sm_120a, Qwen4-35B-A3B).
+# Build TensorFold carbon-v6-rtx natively for RTX 5090 (x86_64 sm_120a, Qwen4-35B-A3B).
 # Uses an NVIDIA CUDA 13.2+ container (default: nvidia/cuda:13.2.0-devel-ubuntu24.04)
 # or a local nvcc if USE_DOCKER=0.
 set -euo pipefail
@@ -23,13 +23,13 @@ if [[ ! -x "$ZIG_DIR/zig" ]]; then
     | tar -xJ -C "$WORK_DIR"
 fi
 
-# 2. Clone upstream TensorFold and apply patch stack (qwen4-base -> carbon-v1..v4 -> carbon-v5-rtx)
+# 2. Clone upstream TensorFold and apply patch stack (qwen4-base -> carbon-v1..v4 -> carbon-v5-rtx -> carbon-v6-rtx)
 TF_SRC="$WORK_DIR/tensorfold"
 if [[ ! -d "$TF_SRC/.git" ]]; then
   echo "==> Cloning TensorFold (${TF_REF})..."
   git clone "$TF_REPO" "$TF_SRC"
   cd "$TF_SRC"
-  git checkout -b carbon-v5-rtx "$TF_REF"
+  git checkout -b carbon-v6-rtx "$TF_REF"
 
   apply_dir() {
     local d="$1"
@@ -46,9 +46,10 @@ if [[ ! -d "$TF_SRC/.git" ]]; then
   apply_dir "$REPO_ROOT/patches/carbon-v3"
   apply_dir "$REPO_ROOT/patches/carbon-v4"
   apply_dir "$REPO_ROOT/patches/carbon-v5-rtx"
+  apply_dir "$REPO_ROOT/patches/carbon-v6-rtx"
 
   git add -A
-  git -c user.name="builder" -c user.email="builder@local" commit -m "Apply carbon-v5-rtx stack"
+  git -c user.name="builder" -c user.email="builder@local" commit -m "Apply carbon-v6-rtx stack"
 fi
 
 # 3. Compile tensorfold-native for sm_120a (Qwen4-35B-A3B shape)
@@ -56,7 +57,7 @@ BUILD_CMD='
   export PATH="$ZIG_BIN:/usr/local/cuda/bin:$PATH"
   zig build native \
     -j'"$JOBS"' \
-    -Doptimize=ReleaseFast \
+    -Doptimize=fast \
     -Dnvcc=/usr/local/cuda/bin/nvcc \
     -Dsm=120 \
     -Dnative-fp-decode=true \

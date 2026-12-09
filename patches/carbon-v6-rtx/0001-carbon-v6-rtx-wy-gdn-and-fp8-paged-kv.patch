@@ -1,0 +1,1180 @@
+From 0a1acdaa0cf1b9b1a6ac566551a9f2621129b12e Mon Sep 17 00:00:00 2001
+From: Ciprian Ursu <ursuciprian@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:22:28 +0200
+Subject: [PATCH] carbon-v6-rtx: BF16 L2-resident WY GDN prefill + engine_paged
+ + FP8 E4M3 paged KV
+
+---
+ zig/kernels/cuda/flashnext_attn.cu            | 175 +++++--
+ zig/kernels/cuda/flashnext_attn_lanes.cuh     |  11 +-
+ zig/kernels/cuda/flashnext_batch.cu           | 438 ++++++++++++++++++
+ zig/kernels/cuda/flashnext_pages.cuh          |   8 +
+ zig/kernels/cuda/flashnext_qsa_tile.cuh       |   2 +-
+ zig/src/families/flashnext/cuda_batch.zig     |  39 ++
+ .../families/flashnext/cuda_batch_kernels.zig |   9 +-
+ zig/src/families/flashnext/cuda_kv_lanes.zig  |  19 +-
+ zig/src/families/flashnext/cuda_lanes.zig     |   8 +-
+ .../families/flashnext/cuda_lanes_load.zig    |  10 +-
+ zig/src/families/flashnext/cuda_pages.zig     |  48 +-
+ zig/src/families/flashnext/cuda_snap.zig      |   1 +
+ zig/src/native/cuda_kv_pool.zig               |   5 +-
+ zig/src/platform/environment.zig              |   1 +
+ 14 files changed, 722 insertions(+), 52 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
+index c0793aa..f952155 100644
+--- a/zig/kernels/cuda/flashnext_attn.cu
++++ b/zig/kernels/cuda/flashnext_attn.cu
+@@ -65,7 +65,7 @@ __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restric
+     const int pos = POS0[0] + r;
+     const long long row = static_cast<long long>(r) * PW;
+     if (head >= NQ + NKV + NI) {
+-        const long long at = PAGED ? page_row(pg, pos, pg.ptok, IHD) : static_cast<long long>(pos) * IHD;
++        const long long at = PAGED ? page_row(pg, pos, pg_ptok(pg), IHD) : static_cast<long long>(pos) * IHD;
+         if (d < IHD) IKC[at + d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
+         return;
+     }
+@@ -84,8 +84,51 @@ __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restric
+     if (head < NQ) {
+         Q[(static_cast<long long>(r) * NQ + head) * HD + d] = out;
+     } else if (!index) {
++        if constexpr (PAGED) {
++            if (pg_kv8(pg)) {
++                const float kf = __bfloat162float(out);
++                const float vf = __bfloat162float(P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d]);
++                float ak = fabsf(kf), av = fabsf(vf);
++#pragma unroll
++                for (int mask = 16; mask >= 1; mask >>= 1) {
++                    ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, mask));
++                    av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, mask));
++                }
++                __syncthreads();
++                if ((d & 31) == 0) {
++                    scratch[d >> 5] = ak;
++                    scratch[8 + (d >> 5)] = av;
++                }
++                __syncthreads();
++                float bmax_k = 0.0f, bmax_v = 0.0f;
++#pragma unroll
++                for (int w = 0; w < 8; ++w) {
++                    bmax_k = fmaxf(bmax_k, scratch[w]);
++                    bmax_v = fmaxf(bmax_v, scratch[8 + w]);
++                }
++                const float sk = fmaxf(bmax_k * (1.0f / 448.0f), 1e-12f);
++                const float sv = fmaxf(bmax_v * (1.0f / 448.0f), 1e-12f);
++                const float inv_sk = __frcp_rn(sk);
++                const float inv_sv = __frcp_rn(sv);
++                const int ptok = pg_ptok(pg);
++                const int off = pos % ptok;
++                const int hk = head - NQ;
++                const long long pbyte = page_byte(pg, pos, ptok);
++                const long long elem = (static_cast<long long>(off) * NKV + hk) * HD + d;
++                reinterpret_cast<uint8_t*>(KC)[pbyte + elem] =
++                    static_cast<uint8_t>(__nv_cvt_float_to_fp8(kf * inv_sk, __NV_SATFINITE, __NV_E4M3));
++                reinterpret_cast<uint8_t*>(VC)[pbyte + elem] =
++                    static_cast<uint8_t>(__nv_cvt_float_to_fp8(vf * inv_sv, __NV_SATFINITE, __NV_E4M3));
++                if (d == 0) {
++                    const long long sgap = static_cast<long long>(ptok) * NKV * HD;
++                    reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(KC) + pbyte + sgap)[off * NKV + hk] = sk;
++                    reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(VC) + pbyte + sgap)[off * NKV + hk] = sv;
++                }
++                return;
++            }
++        }
+         const long long slot = static_cast<long long>(pos) * NKV + head - NQ;
+-        const long long at = PAGED ? page_row(pg, pos, pg.ptok, NKV * HD) + (head - NQ) * HD : slot * HD;
++        const long long at = PAGED ? page_row(pg, pos, pg_ptok(pg), NKV * HD) + (head - NQ) * HD : slot * HD;
+         KC[at + d] = out;
+         VC[at + d] = P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d];
+     } else {
+@@ -198,7 +241,7 @@ __device__ __forceinline__ void fn_qsa_pool_body(const __nv_bfloat16* __restrict
+     const int b = p0 / RATIO + blockIdx.x, d = threadIdx.x;
+     if (RATIO * b + RATIO > p0 + R) return;
+     // the block's keys: rows RATIO * b on, or (PAGED) the same rows of its one page (a page holds whole blocks)
+-    const __nv_bfloat16* keys = IKC + (PAGED ? page_row(pg, RATIO * b, pg.ptok, DI) : 0);
++    const __nv_bfloat16* keys = IKC + (PAGED ? page_row(pg, RATIO * b, pg_ptok(pg), DI) : 0);
+     const long long first = PAGED ? 0 : static_cast<long long>(RATIO) * b;
+     float acc = bf(keys[first * DI + d]);
+     for (int k = 1; k < RATIO; ++k) acc = __fadd_rn(acc, bf(keys[(first + k) * DI + d]));
+@@ -208,7 +251,7 @@ __device__ __forceinline__ void fn_qsa_pool_body(const __nv_bfloat16* __restrict
+     const int p = partner(d, HALF);
+     const float xn = rbf(__fmul_rn(__fmul_rn(x, rinv), W[d]));
+     const float xpn = rbf(__fmul_rn(__fmul_rn(xs[p], rinv), W[p]));
+-    const long long at = PAGED ? page_row(pg, b, pg.ptok / RATIO, DI) : static_cast<long long>(b) * DI;
++    const long long at = PAGED ? page_row(pg, b, pg_ptok(pg) / RATIO, DI) : static_cast<long long>(b) * DI;
+     POOLED[at + d] = __float2bfloat16_rn(rope(xn, xpn, d, HALF, media_pos(RATIO * b, d, HALF, rope3, n, delta), INV));
+ }
+ 
+@@ -278,7 +321,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
+ }
+ 
+ // A row, KV head and chunk: stage its key addresses once a tile, then retain the online softmax and partials.
+-template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false>
++template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false, bool KV8 = false>
+ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
+                                             const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
+                                             float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+@@ -294,6 +337,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+     __shared__ float red_m[4][QR], red_l[4][QR];
+     __shared__ int key_ids[NB][TK];
+     __shared__ long long key_at[PAGED ? NB : 1][PAGED ? TK : 1];
++    __shared__ float key_sc[KV8 ? NB : 1][KV8 ? 2 : 1][KV8 ? TK : 1];
+     const int r = blockIdx.x, hk = blockIdx.y, c = blockIdx.z;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+     int n = POS0[0] + r + 1;
+@@ -306,37 +350,98 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+     const int c_end = FUSE ? (n + CH - 1) / CH : c + 1;
+     if (c * CH >= n) return;
+     int start = c * CH;
++    const int ptok = PAGED ? pg_ptok(pg) : 1;
++    const long long sgap = static_cast<long long>(ptok) * HK * HD;
+     for (int e = threadIdx.x; e < QR * HD / 8; e += blockDim.x) {
+         const int i = e / (HD / 8), v = e % (HD / 8);
+         qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(r) * H + hk * G + min(i, G - 1)) * HD + 8 * v, i < G);
+     }
+-    // a tile's key ids, then its keys and values staged as two cp.async groups
++    if constexpr (KV8) {
++        qmm_frag::commit();
++        qmm_frag::wait<0>();
++        __syncthreads();
++    }
++    auto set_key_meta = [&](int buf, int tid, int key) {
++        key_ids[buf][tid] = key;
++        if constexpr (KV8) {
++            if (key >= 0) {
++                const int kpage = key / ptok;
++                const int off = key - kpage * ptok;
++                const long long pbyte = static_cast<long long>(pg.pt[kpage]) * (pg.ps * 2LL);
++                key_at[buf][tid] = pbyte + (static_cast<long long>(off) * HK + hk) * HD;
++                key_sc[buf][0][tid] = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(KC) + pbyte + sgap)[off * HK + hk];
++                key_sc[buf][1][tid] = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(VC) + pbyte + sgap)[off * HK + hk];
++            } else {
++                key_at[buf][tid] = 0;
++                key_sc[buf][0][tid] = 0.0f;
++                key_sc[buf][1][tid] = 0.0f;
++            }
++        } else if constexpr (PAGED) {
++            key_at[buf][tid] = page_row(pg, max(key, 0), ptok, static_cast<long long>(HK) * HD) + hk * HD;
++        }
++    };
++    auto load_kv8 = [&](const __nv_bfloat16* src, Row* dst, int buf, int pass) {
++        const uint8_t* base = reinterpret_cast<const uint8_t*>(src);
++        for (int e = threadIdx.x; e < TK * HD / 16; e += blockDim.x) {
++            const int k = e / (HD / 16), v = e % (HD / 16), key = key_ids[buf][k];
++            if (key >= 0) {
++                const uint4 raw = *reinterpret_cast<const uint4*>(base + key_at[buf][k] + 16 * v);
++                const float sc = key_sc[buf][pass][k];
++                const __nv_fp8x2_storage_t* p2 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&raw);
++                uint32_t out0[4], out1[4];
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    const __half2 h0 = __nv_cvt_fp8x2_to_halfraw2(p2[i], __NV_E4M3);
++                    const float2 f0 = __half22float2(h0);
++                    const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
++                    out0[i] = *reinterpret_cast<const uint32_t*>(&b0);
++                    const __half2 h1 = __nv_cvt_fp8x2_to_halfraw2(p2[4 + i], __NV_E4M3);
++                    const float2 f1 = __half22float2(h1);
++                    const __nv_bfloat162 b1 = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
++                    out1[i] = *reinterpret_cast<const uint32_t*>(&b1);
++                }
++                *reinterpret_cast<uint4*>(&dst[k][16 * v]) = make_uint4(out0[0], out0[1], out0[2], out0[3]);
++                *reinterpret_cast<uint4*>(&dst[k][16 * v + 8]) = make_uint4(out1[0], out1[1], out1[2], out1[3]);
++            } else {
++                *reinterpret_cast<uint4*>(&dst[k][16 * v]) = make_uint4(0u, 0u, 0u, 0u);
++                *reinterpret_cast<uint4*>(&dst[k][16 * v + 8]) = make_uint4(0u, 0u, 0u, 0u);
++            }
++        }
++    };
++    // a tile's key ids, then its keys and values staged as two cp.async groups (or FP8->BF16 dequant for KV8)
+     auto load = [&](int t0, int buf) {
+         if (threadIdx.x < TK) {
+             const int ki = start + t0 + threadIdx.x;
+             const int key = ki < n ? (sparse ? IDS[static_cast<long long>(r) * IDW + ki] : ki) : -1;
+-            key_ids[buf][threadIdx.x] = key;
+-            if constexpr (PAGED) key_at[buf][threadIdx.x] = page_row(pg, max(key, 0), pg.ptok, static_cast<long long>(HK) * HD) + hk * HD;
++            set_key_meta(buf, threadIdx.x, key);
+         }
+         __syncthreads();
+         for (int pass = 0; pass < 2; ++pass) {
+             const __nv_bfloat16* src = pass == 0 ? KC : VC;
+             Row* dst = tiles_kv + (buf * 2 + pass) * TK;
+-            for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
+-                const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[buf][k];
+-                qmm_frag::cp16z(&dst[k][8 * v], src + (PAGED ? key_at[buf][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
++            if constexpr (KV8) {
++                load_kv8(src, dst, buf, pass);
++            } else {
++                for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
++                    const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[buf][k];
++                    qmm_frag::cp16z(&dst[k][8 * v], src + (PAGED ? key_at[buf][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
++                }
++                qmm_frag::commit();
+             }
+-            qmm_frag::commit();
+         }
+     };
+     // ONE: the keys (pass 0) or the values (pass 1) of the tile whose ids are in key_ids[0], into the one buffer
+     auto load_one = [&](int pass) {
+         const __nv_bfloat16* src = pass == 0 ? KC : VC;
+-        for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
+-            const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[0][k];
+-            qmm_frag::cp16z(&tiles_kv[k][8 * v], src + (PAGED ? key_at[0][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
++        if constexpr (KV8) {
++            load_kv8(src, tiles_kv, 0, pass);
++        } else {
++            for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
++                const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[0][k];
++                qmm_frag::cp16z(&tiles_kv[k][8 * v], src + (PAGED ? key_at[0][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
++            }
++            qmm_frag::commit();
+         }
+-        qmm_frag::commit();
+     };
+     float mm[2] = {-INFINITY, -INFINITY}, ll[2] = {0.0f, 0.0f}, oo[FUSE ? 8 : 1][4] = {};
+     for (int cc = c; cc < c_end; ++cc) {
+@@ -352,8 +457,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+             if (threadIdx.x < TK) {
+                 const int ki = start + t0 + threadIdx.x;
+                 const int key = ki < n ? (sparse ? IDS[static_cast<long long>(r) * IDW + ki] : ki) : -1;
+-                key_ids[0][threadIdx.x] = key;
+-                if constexpr (PAGED) key_at[0][threadIdx.x] = page_row(pg, max(key, 0), pg.ptok, static_cast<long long>(HK) * HD) + hk * HD;
++                set_key_meta(0, threadIdx.x, key);
+             }
+             __syncthreads();
+             load_one(0);
+@@ -364,8 +468,10 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+         Row* kt = tiles_kv + (ONE ? 0 : buf * 2 * TK);
+         Row* vt = ONE ? kt : kt + TK;
+         const int* keys = key_ids[buf];
+-        if constexpr (ONE) qmm_frag::wait<0>();
+-        else if (ahead) qmm_frag::wait<3>(); else qmm_frag::wait<1>();
++        if constexpr (!KV8) {
++            if constexpr (ONE) qmm_frag::wait<0>();
++            else if (ahead) qmm_frag::wait<3>(); else qmm_frag::wait<1>();
++        }
+         __syncthreads();
+         constexpr int JT = TK / 32;  // a warp's 8-key tiles
+         float s[JT][4] = {};
+@@ -427,7 +533,9 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+             rows[h] = __fadd_rn(rows[h], __shfl_xor_sync(0xffffffffu, rows[h], 2));
+             if (t == 0) red_l[warp][g + 8 * h] = rows[h];
+         }
+-        if (ONE) qmm_frag::wait<0>(); else if (ahead) qmm_frag::wait<2>(); else qmm_frag::wait<0>();
++        if constexpr (!KV8) {
++            if (ONE) qmm_frag::wait<0>(); else if (ahead) qmm_frag::wait<2>(); else qmm_frag::wait<0>();
++        }
+         __syncthreads();
+ #pragma unroll
+         for (int h = 0; h < 2; ++h) {
+@@ -546,8 +654,10 @@ extern "C" __global__ void __launch_bounds__(128)
+                         const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0, float* __restrict__ OUT,
+                         const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR, int H,
+                         int HK, int G, int CH, float SCALE, int IDW, int QSA, Pg pg) {
+-    attn_chunks<1, true, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW,
+-                                     QSA, pg);
++    if (pg_kv8(pg))
++        attn_chunks<1, true, true, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA, pg);
++    else
++        attn_chunks<1, true, true, true, false>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA, pg);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128)
+@@ -556,8 +666,10 @@ extern "C" __global__ void __launch_bounds__(128)
+                              float* __restrict__ PM, float* __restrict__ PL, const int* __restrict__ IDS,
+                              const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G, int CH,
+                              int NCH, float SCALE, int IDW, int QSA, Pg pg) {
+-    attn_chunks<1, true, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
+-                                      pg);
++    if (pg_kv8(pg))
++        attn_chunks<1, true, false, true, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA, pg);
++    else
++        attn_chunks<1, true, false, true, false>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA, pg);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128)
+@@ -566,8 +678,10 @@ extern "C" __global__ void __launch_bounds__(128)
+                                float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
+                                int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA, Pg pg) {
+-    attn_chunks<2, false, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
+-                                       pg);
++    if (pg_kv8(pg))
++        attn_chunks<2, false, false, true, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA, pg);
++    else
++        attn_chunks<2, false, false, true, false>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA, pg);
+ }
+ 
+ // attention._merge, program (row, head) of HD threads: the head's chunk partials merged in chunk order, o / l.
+@@ -636,7 +750,10 @@ fn_attn_fused_pipe_paged(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat1
+                          float* __restrict__ OUT, const int* __restrict__ IDS, const int* __restrict__ NKR,
+                          const int* __restrict__ SPR, int H, int HK, int G, int CH,
+                          float SCALE, int IDW, int QSA, Pg pg) {
+-    attn_chunks<2, false, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA, pg);
++    if (pg_kv8(pg))
++        attn_chunks<2, false, true, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA, pg);
++    else
++        attn_chunks<2, false, true, true, false>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA, pg);
+ }
+ 
+ // PP-3: Tensor Core QSA indexer scoring (m16n8k16 BF16 Tensor Cores, 16 rows x 64 key blocks per CTA, 3.6x faster at 32K-131K).
+@@ -671,7 +788,7 @@ __device__ __forceinline__ void scores_tc_body(
+         int bi = idx / (DI / 8), v = idx % (DI / 8);
+         int b = b0 + bi;
+         bool ok = b < cmax;
+-        long long off = PAGED ? page_row(pg, ok ? b : 0, pg.ptok / RATIO, DI) : (long long)(ok ? b : 0) * DI;
++        long long off = PAGED ? page_row(pg, ok ? b : 0, pg_ptok(pg) / RATIO, DI) : (long long)(ok ? b : 0) * DI;
+         qmm_frag::cp16z(&ks[bi][v * 8], POOLED + off + v * 8, ok);
+     }
+     qmm_frag::commit();
+diff --git a/zig/kernels/cuda/flashnext_attn_lanes.cuh b/zig/kernels/cuda/flashnext_attn_lanes.cuh
+index 770fdeb..7cb0751 100644
+--- a/zig/kernels/cuda/flashnext_attn_lanes.cuh
++++ b/zig/kernels/cuda/flashnext_attn_lanes.cuh
+@@ -52,9 +52,14 @@ extern "C" __global__ void __launch_bounds__(128)
+                          int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA, const Pg* __restrict__ PG) {
+     const int l = fn_lanes::lane(LI, blockIdx.x);
+     const Pg pg = PG[l];
+-    if (pg.pt)
+-        attn_chunks<2, false, false, true>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO, PM,
+-                                           PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA, pg);
++    if (pg.pt) {
++        if (pg_kv8(pg))
++            attn_chunks<2, false, false, true, true>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO, PM,
++                                                     PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA, pg);
++        else
++            attn_chunks<2, false, false, true, false>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO, PM,
++                                                      PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA, pg);
++    }
+     else
+         attn_chunks<2>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO, PM, PL, IDS, NKR, SPR,
+                        H, HK, G, CH, NCH, SCALE, IDW, QSA);
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index 1ca9aea..faffc5d 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -682,3 +682,441 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
+ 
+ // The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through memory.
+ #include "flashnext_gdn_fused.cuh"
++
++
++// ---- BF16 L2-Resident Chunkwise WY m16n8k16 Tensor Core GDN Prefill (C=64, DK=128, DV=128) ----
++namespace fn_gdn_wy {
++using namespace fn_gdn;
++constexpr int C = 64;
++
++__device__ __forceinline__ uint32_t pack_bf2(__nv_bfloat16 a, __nv_bfloat16 b) {
++    __nv_bfloat162 v = __halves2bfloat162(a, b);
++    return *reinterpret_cast<const uint32_t*>(&v);
++}
++
++__device__ __forceinline__ void mma_bf16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
++        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++
++template <int NK, int NV>
++__device__ __forceinline__ void prep(
++        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
++        const float* __restrict__ gb, int row_off, int rows,
++        __nv_bfloat16* __restrict__ W_out, __nv_bfloat16* __restrict__ U_out,
++        __nv_bfloat16* __restrict__ M_out, float* __restrict__ P_out) {
++    extern __shared__ __align__(16) unsigned char smem[];
++    __nv_bfloat16 (*K_s)[128] = reinterpret_cast<__nv_bfloat16 (*)[128]>(smem);           // 16,384 B
++    __nv_bfloat16 (*Q_s)[128] = reinterpret_cast<__nv_bfloat16 (*)[128]>(smem + 16384);   // 16,384 B
++    float (*A_s)[64]          = reinterpret_cast<float (*)[64]>(smem + 32768);            // 16,384 B
++    float* P_s = reinterpret_cast<float*>(smem + 49152);                                  //    256 B
++    float* B_s = P_s + 64;                                                                //    256 B
++
++    const int c = blockIdx.x, hv = blockIdx.y, hk = hv / (NV / NK);
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t = lane & 3;
++    const int r0 = row_off + c * C, m = min(C, rows - c * C);
++    const size_t ch_idx = (size_t)c * NV + hv;
++
++    if (tid == 0) {
++        float acc = 0.0f;
++        for (int i = 0; i < C; ++i) {
++            if (i < m) {
++                const float2 gbv = *reinterpret_cast<const float2*>(gb + ((size_t)(r0 + i) * NV + hv) * 2);
++                acc += logf(fmaxf(gbv.x, 1e-30f));
++                P_s[i] = acc;
++                B_s[i] = gbv.y;
++            } else {
++                P_s[i] = acc;
++                B_s[i] = 0.0f;
++            }
++        }
++    }
++    for (int i = tid; i < C * 32; i += 128) {
++        int r = i >> 5, col4 = (i & 31) * 4;
++        float4 kv = (r < m) ? *reinterpret_cast<const float4*>(kn + ((size_t)(r0 + r) * NK + hk) * DK + col4)
++                            : make_float4(0.f, 0.f, 0.f, 0.f);
++        float4 qv = (r < m) ? *reinterpret_cast<const float4*>(qn + ((size_t)(r0 + r) * NK + hk) * DK + col4)
++                            : make_float4(0.f, 0.f, 0.f, 0.f);
++        *reinterpret_cast<__nv_bfloat162*>(&K_s[r][col4])     = __floats2bfloat162_rn(kv.x, kv.y);
++        *reinterpret_cast<__nv_bfloat162*>(&K_s[r][col4 + 2]) = __floats2bfloat162_rn(kv.z, kv.w);
++        *reinterpret_cast<__nv_bfloat162*>(&Q_s[r][col4])     = __floats2bfloat162_rn(qv.x, qv.y);
++        *reinterpret_cast<__nv_bfloat162*>(&Q_s[r][col4 + 2]) = __floats2bfloat162_rn(qv.z, qv.w);
++    }
++    __syncthreads();
++    if (tid < C) P_out[ch_idx * C + tid] = P_s[tid];
++
++    const int wr0 = warp * 16;
++    __nv_bfloat16* M_dst = M_out + ch_idx * C * C;
++    for (int nc = 0; nc < 8; ++nc) {
++        const int n0 = nc * 8;
++        const int r_a = wr0 + gq, r_b = r_a + 8, c0 = n0 + 2 * t, c1 = c0 + 1;
++        if (n0 >= wr0 + 16) {
++            A_s[r_a][c0] = 0.f; A_s[r_a][c1] = 0.f;
++            A_s[r_b][c0] = 0.f; A_s[r_b][c1] = 0.f;
++            *reinterpret_cast<__nv_bfloat162*>(M_dst + r_a * C + c0) = __floats2bfloat162_rn(0.f, 0.f);
++            *reinterpret_cast<__nv_bfloat162*>(M_dst + r_b * C + c0) = __floats2bfloat162_rn(0.f, 0.f);
++            continue;
++        }
++        float dk_acc[4] = {0.f, 0.f, 0.f, 0.f};
++        float dq_acc[4] = {0.f, 0.f, 0.f, 0.f};
++        #pragma unroll
++        for (int k0 = 0; k0 < DK; k0 += 16) {
++            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&K_s[n0 + gq][k0 + 2 * t]);
++            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&K_s[n0 + gq][k0 + 2 * t + 8]);
++            uint32_t ka0 = *reinterpret_cast<const uint32_t*>(&K_s[r_a][k0 + 2 * t]);
++            uint32_t ka1 = *reinterpret_cast<const uint32_t*>(&K_s[r_b][k0 + 2 * t]);
++            uint32_t ka2 = *reinterpret_cast<const uint32_t*>(&K_s[r_a][k0 + 2 * t + 8]);
++            uint32_t ka3 = *reinterpret_cast<const uint32_t*>(&K_s[r_b][k0 + 2 * t + 8]);
++            mma_bf16(dk_acc, ka0, ka1, ka2, ka3, b0, b1);
++            uint32_t qa0 = *reinterpret_cast<const uint32_t*>(&Q_s[r_a][k0 + 2 * t]);
++            uint32_t qa1 = *reinterpret_cast<const uint32_t*>(&Q_s[r_b][k0 + 2 * t]);
++            uint32_t qa2 = *reinterpret_cast<const uint32_t*>(&Q_s[r_a][k0 + 2 * t + 8]);
++            uint32_t qa3 = *reinterpret_cast<const uint32_t*>(&Q_s[r_b][k0 + 2 * t + 8]);
++            mma_bf16(dq_acc, qa0, qa1, qa2, qa3, b0, b1);
++        }
++        const float e_a0 = (r_a >= c0 && r_a < m) ? expf(P_s[r_a] - P_s[c0]) : 0.f;
++        const float e_a1 = (r_a >= c1 && r_a < m) ? expf(P_s[r_a] - P_s[c1]) : 0.f;
++        const float e_b0 = (r_b >= c0 && r_b < m) ? expf(P_s[r_b] - P_s[c0]) : 0.f;
++        const float e_b1 = (r_b >= c1 && r_b < m) ? expf(P_s[r_b] - P_s[c1]) : 0.f;
++        *reinterpret_cast<__nv_bfloat162*>(M_dst + r_a * C + c0) = __floats2bfloat162_rn(e_a0 * dq_acc[0], e_a1 * dq_acc[1]);
++        *reinterpret_cast<__nv_bfloat162*>(M_dst + r_b * C + c0) = __floats2bfloat162_rn(e_b0 * dq_acc[2], e_b1 * dq_acc[3]);
++        A_s[r_a][c0] = (r_a == c0) ? 1.f : (r_a > c0 && r_a < m) ? (B_s[r_a] * e_a0 * dk_acc[0]) : 0.f;
++        A_s[r_a][c1] = (r_a == c1) ? 1.f : (r_a > c1 && r_a < m) ? (B_s[r_a] * e_a1 * dk_acc[1]) : 0.f;
++        A_s[r_b][c0] = (r_b == c0) ? 1.f : (r_b > c0 && r_b < m) ? (B_s[r_b] * e_b0 * dk_acc[2]) : 0.f;
++        A_s[r_b][c1] = (r_b == c1) ? 1.f : (r_b > c1 && r_b < m) ? (B_s[r_b] * e_b1 * dk_acc[3]) : 0.f;
++    }
++    __syncthreads();
++
++    // Fast block-triangular inverse T = A^{-1} in FP32 inside A_s (3 __syncthreads()!)
++    {
++        const int b0 = warp * 16;
++        for (int i = 1; i < 16; ++i) {
++            float val = 0.f;
++            if (lane < i) {
++                float acc = A_s[b0 + i][b0 + lane];
++                for (int k = lane + 1; k < i; ++k) acc = fmaf(A_s[b0 + i][b0 + k], A_s[b0 + k][b0 + lane], acc);
++                val = -acc;
++            }
++            __syncwarp();
++            if (lane < i) A_s[b0 + i][b0 + lane] = val;
++            __syncwarp();
++        }
++    }
++    __syncthreads();
++    {
++        const int blk = warp >> 1;
++        const int half_w = warp & 1;
++        const int r_off = blk * 32 + 16 + half_w * 8;
++        const int c_off = blk * 32;
++        float (*X_s)[16] = reinterpret_cast<float (*)[16]>(Q_s) + blk * 16;
++        for (int idx = lane; idx < 8 * 16; idx += 32) {
++            int r = idx >> 4, col = idx & 15;
++            float s = 0.f;
++            for (int k = col; k < 16; ++k) s = fmaf(A_s[r_off + r][c_off + k], A_s[c_off + k][c_off + col], s);
++            X_s[half_w * 8 + r][col] = s;
++        }
++        __syncthreads();
++        for (int idx = lane; idx < 8 * 16; idx += 32) {
++            int r = idx >> 4, col = idx & 15;
++            const int ri = half_w * 8 + r;
++            float s = 0.f;
++            for (int k = 0; k <= ri; ++k) s = fmaf(A_s[c_off + 16 + ri][c_off + 16 + k], X_s[k][col], s);
++            A_s[c_off + 16 + ri][c_off + col] = -s;
++        }
++    }
++    __syncthreads();
++    {
++        float (*X_s)[32] = reinterpret_cast<float (*)[32]>(Q_s);
++        for (int idx = tid; idx < 32 * 32; idx += 128) {
++            int r = idx >> 5, col = idx & 31;
++            float s = 0.f;
++            for (int k = col; k < 32; ++k) s = fmaf(A_s[32 + r][k], A_s[k][col], s);
++            X_s[r][col] = s;
++        }
++        __syncthreads();
++        for (int idx = tid; idx < 32 * 32; idx += 128) {
++            int r = idx >> 5, col = idx & 31;
++            float s = 0.f;
++            for (int k = 0; k <= r; ++k) s = fmaf(A_s[32 + r][32 + k], X_s[k][col], s);
++            A_s[32 + r][col] = -s;
++        }
++    }
++    __syncthreads();
++
++    __nv_bfloat16 (*T_bf)[64] = reinterpret_cast<__nv_bfloat16 (*)[64]>(Q_s);
++    for (int i = tid; i < C * 32; i += 128) {
++        int r = i >> 5, col2 = (i & 31) * 2;
++        *reinterpret_cast<__nv_bfloat162*>(&T_bf[r][col2]) = __floats2bfloat162_rn(A_s[r][col2], A_s[r][col2 + 1]);
++    }
++    for (int i = tid; i < C * 32; i += 128) {
++        int r = i >> 5, col4 = (i & 31) * 4;
++        float sc = (r < m) ? (B_s[r] * expf(P_s[r])) : 0.f;
++        float2 k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&K_s[r][col4]));
++        float2 k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&K_s[r][col4 + 2]));
++        *reinterpret_cast<__nv_bfloat162*>(&K_s[r][col4])     = __floats2bfloat162_rn(k01.x * sc, k01.y * sc);
++        *reinterpret_cast<__nv_bfloat162*>(&K_s[r][col4 + 2]) = __floats2bfloat162_rn(k23.x * sc, k23.y * sc);
++    }
++    __syncthreads();
++
++    __nv_bfloat16* W_dst = W_out + ch_idx * C * DK;
++    const int k_lim = wr0 + 16;
++    for (int nc = 0; nc < 16; ++nc) {
++        const int n0 = nc * 8;
++        float d[4] = {0.f, 0.f, 0.f, 0.f};
++        for (int k0 = 0; k0 < k_lim; k0 += 16) {
++            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&T_bf[wr0 + gq][k0 + 2 * t]);
++            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&T_bf[wr0 + gq + 8][k0 + 2 * t]);
++            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&T_bf[wr0 + gq][k0 + 2 * t + 8]);
++            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&T_bf[wr0 + gq + 8][k0 + 2 * t + 8]);
++            uint32_t b0 = pack_bf2(K_s[k0 + 2 * t][n0 + gq],     K_s[k0 + 2 * t + 1][n0 + gq]);
++            uint32_t b1 = pack_bf2(K_s[k0 + 2 * t + 8][n0 + gq], K_s[k0 + 2 * t + 9][n0 + gq]);
++            mma_bf16(d, a0, a1, a2, a3, b0, b1);
++        }
++        *reinterpret_cast<__nv_bfloat162*>(W_dst + (wr0 + gq) * DK + n0 + 2 * t)     = __floats2bfloat162_rn(d[0], d[1]);
++        *reinterpret_cast<__nv_bfloat162*>(W_dst + (wr0 + gq + 8) * DK + n0 + 2 * t) = __floats2bfloat162_rn(d[2], d[3]);
++    }
++    __syncthreads();
++
++    for (int i = tid; i < C * 32; i += 128) {
++        int r = i >> 5, col4 = (i & 31) * 4;
++        float sc = (r < m) ? B_s[r] : 0.f;
++        float4 vv = (r < m) ? *reinterpret_cast<const float4*>(v + ((size_t)(r0 + r) * NV + hv) * DV + col4)
++                            : make_float4(0.f, 0.f, 0.f, 0.f);
++        *reinterpret_cast<__nv_bfloat162*>(&K_s[r][col4])     = __floats2bfloat162_rn(vv.x * sc, vv.y * sc);
++        *reinterpret_cast<__nv_bfloat162*>(&K_s[r][col4 + 2]) = __floats2bfloat162_rn(vv.z * sc, vv.w * sc);
++    }
++    __syncthreads();
++    __nv_bfloat16* U_dst = U_out + ch_idx * C * DV;
++    for (int nc = 0; nc < 16; ++nc) {
++        const int n0 = nc * 8;
++        float d[4] = {0.f, 0.f, 0.f, 0.f};
++        for (int k0 = 0; k0 < k_lim; k0 += 16) {
++            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&T_bf[wr0 + gq][k0 + 2 * t]);
++            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&T_bf[wr0 + gq + 8][k0 + 2 * t]);
++            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&T_bf[wr0 + gq][k0 + 2 * t + 8]);
++            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&T_bf[wr0 + gq + 8][k0 + 2 * t + 8]);
++            uint32_t b0 = pack_bf2(K_s[k0 + 2 * t][n0 + gq],     K_s[k0 + 2 * t + 1][n0 + gq]);
++            uint32_t b1 = pack_bf2(K_s[k0 + 2 * t + 8][n0 + gq], K_s[k0 + 2 * t + 9][n0 + gq]);
++            mma_bf16(d, a0, a1, a2, a3, b0, b1);
++        }
++        *reinterpret_cast<__nv_bfloat162*>(U_dst + (wr0 + gq) * DV + n0 + 2 * t)     = __floats2bfloat162_rn(d[0], d[1]);
++        *reinterpret_cast<__nv_bfloat162*>(U_dst + (wr0 + gq + 8) * DV + n0 + 2 * t) = __floats2bfloat162_rn(d[2], d[3]);
++    }
++}
++
++template <int NK, int NV>
++__device__ __forceinline__ void state_pass(
++        const float* __restrict__ qn, const float* __restrict__ kn,
++        const __nv_bfloat16* __restrict__ W_in, const __nv_bfloat16* __restrict__ U_in,
++        const __nv_bfloat16* __restrict__ M_in, const float* __restrict__ P_in,
++        const float* state_in, float* state_out, int row_off, int rows, float* __restrict__ ys_out) {
++    extern __shared__ __align__(16) unsigned char smem[];
++    float (*S_s)[128]          = reinterpret_cast<float (*)[128]>(smem);                // 16,384 B (32 x 128 FP32)
++    __nv_bfloat16 (*S_bf)[128] = reinterpret_cast<__nv_bfloat16 (*)[128]>(smem + 16384);//  8,192 B (32 x 128 BF16)
++    __nv_bfloat16 (*D_s)[32]   = reinterpret_cast<__nv_bfloat16 (*)[32]>(smem + 24576); //  4,096 B (64 x 32 BF16)
++    __nv_bfloat16 (*T_s)[128]  = reinterpret_cast<__nv_bfloat16 (*)[128]>(smem + 28672);// 16,384 B (64 x 128 BF16)
++    float* P_s                 = reinterpret_cast<float*>(smem + 45056);                //    256 B
++
++    const int hv = blockIdx.x, dv0 = blockIdx.y * 32, hk = hv / (NV / NK);
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t = lane & 3;
++    const int wr0 = warp * 16;
++    const size_t sbase = (size_t)hv * DV * DK + (size_t)dv0 * DK;
++
++    for (int i = tid; i < 32 * 32; i += 128) {
++        int r = i >> 5, col4 = (i & 31) * 4;
++        float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)r * DK + col4);
++        *reinterpret_cast<float4*>(&S_s[r][col4]) = sv;
++        *reinterpret_cast<__nv_bfloat162*>(&S_bf[r][col4])     = __floats2bfloat162_rn(sv.x, sv.y);
++        *reinterpret_cast<__nv_bfloat162*>(&S_bf[r][col4 + 2]) = __floats2bfloat162_rn(sv.z, sv.w);
++    }
++    __syncthreads();
++
++    const int n_chunks = (rows + C - 1) / C;
++    for (int c = 0; c < n_chunks; ++c) {
++        const int r0 = row_off + c * C, m = min(C, rows - c * C);
++        const size_t ch_idx = (size_t)c * NV + hv;
++        if (tid < C) P_s[tid] = P_in[ch_idx * C + tid];
++        const __nv_bfloat16* W_c = W_in + ch_idx * C * DK;
++        for (int i = tid; i < C * 16; i += 128) {
++            int r = i >> 4, col8 = (i & 15) * 8;
++            *reinterpret_cast<uint4*>(&T_s[r][col8]) = *reinterpret_cast<const uint4*>(W_c + r * DK + col8);
++        }
++        __syncthreads();
++        const float p_end = P_s[m - 1];
++        const float g_end = expf(p_end);
++
++        const __nv_bfloat16* U_c = U_in + ch_idx * C * DV;
++        float ws[4][4] = {{0},{0},{0},{0}};
++        #pragma unroll
++        for (int k0 = 0; k0 < DK; k0 += 16) {
++            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&T_s[wr0 + gq][k0 + 2 * t]);
++            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&T_s[wr0 + gq + 8][k0 + 2 * t]);
++            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&T_s[wr0 + gq][k0 + 2 * t + 8]);
++            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&T_s[wr0 + gq + 8][k0 + 2 * t + 8]);
++            #pragma unroll
++            for (int nt = 0; nt < 4; ++nt) {
++                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&S_bf[nt * 8 + gq][k0 + 2 * t]);
++                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&S_bf[nt * 8 + gq][k0 + 2 * t + 8]);
++                mma_bf16(ws[nt], a0, a1, a2, a3, b0, b1);
++            }
++        }
++        #pragma unroll
++        for (int nt = 0; nt < 4; ++nt) {
++            const int r_a = wr0 + gq, r_b = r_a + 8, col = nt * 8 + 2 * t;
++            float2 ua = (r_a < m) ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(U_c + r_a * DV + dv0 + col)) : make_float2(0.f, 0.f);
++            float2 ub = (r_b < m) ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(U_c + r_b * DV + dv0 + col)) : make_float2(0.f, 0.f);
++            *reinterpret_cast<__nv_bfloat162*>(&D_s[r_a][col]) = (r_a < m) ? __floats2bfloat162_rn(ua.x - ws[nt][0], ua.y - ws[nt][1]) : __floats2bfloat162_rn(0.f, 0.f);
++            *reinterpret_cast<__nv_bfloat162*>(&D_s[r_b][col]) = (r_b < m) ? __floats2bfloat162_rn(ub.x - ws[nt][2], ub.y - ws[nt][3]) : __floats2bfloat162_rn(0.f, 0.f);
++        }
++        __syncthreads();
++
++        for (int i = tid; i < C * 32; i += 128) {
++            int r = i >> 5, col4 = (i & 31) * 4;
++            float sc = (r < m) ? expf(P_s[r]) : 0.f;
++            float4 qv = (r < m) ? *reinterpret_cast<const float4*>(qn + ((size_t)(r0 + r) * NK + hk) * DK + col4)
++                                : make_float4(0.f, 0.f, 0.f, 0.f);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[r][col4])     = __floats2bfloat162_rn(qv.x * sc, qv.y * sc);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[r][col4 + 2]) = __floats2bfloat162_rn(qv.z * sc, qv.w * sc);
++        }
++        __syncthreads();
++        float o[4][4] = {{0},{0},{0},{0}};
++        #pragma unroll
++        for (int k0 = 0; k0 < DK; k0 += 16) {
++            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&T_s[wr0 + gq][k0 + 2 * t]);
++            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&T_s[wr0 + gq + 8][k0 + 2 * t]);
++            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&T_s[wr0 + gq][k0 + 2 * t + 8]);
++            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&T_s[wr0 + gq + 8][k0 + 2 * t + 8]);
++            #pragma unroll
++            for (int nt = 0; nt < 4; ++nt) {
++                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&S_bf[nt * 8 + gq][k0 + 2 * t]);
++                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&S_bf[nt * 8 + gq][k0 + 2 * t + 8]);
++                mma_bf16(o[nt], a0, a1, a2, a3, b0, b1);
++            }
++        }
++        __syncthreads();
++        const __nv_bfloat16* M_c = M_in + ch_idx * C * C;
++        __nv_bfloat16 (*M_s)[64] = reinterpret_cast<__nv_bfloat16 (*)[64]>(T_s);
++        for (int i = tid; i < C * 8; i += 128) {
++            int r = i >> 3, col8 = (i & 7) * 8;
++            *reinterpret_cast<uint4*>(&M_s[r][col8]) = *reinterpret_cast<const uint4*>(M_c + r * C + col8);
++        }
++        __syncthreads();
++        const int k_lim = wr0 + 16;
++        for (int k0 = 0; k0 < k_lim; k0 += 16) {
++            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&M_s[wr0 + gq][k0 + 2 * t]);
++            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&M_s[wr0 + gq + 8][k0 + 2 * t]);
++            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&M_s[wr0 + gq][k0 + 2 * t + 8]);
++            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&M_s[wr0 + gq + 8][k0 + 2 * t + 8]);
++            #pragma unroll
++            for (int nt = 0; nt < 4; ++nt) {
++                uint32_t b0 = pack_bf2(D_s[k0 + 2 * t][nt * 8 + gq],     D_s[k0 + 2 * t + 1][nt * 8 + gq]);
++                uint32_t b1 = pack_bf2(D_s[k0 + 2 * t + 8][nt * 8 + gq], D_s[k0 + 2 * t + 9][nt * 8 + gq]);
++                mma_bf16(o[nt], a0, a1, a2, a3, b0, b1);
++            }
++        }
++        #pragma unroll
++        for (int nt = 0; nt < 4; ++nt) {
++            const int r_a = wr0 + gq, r_b = r_a + 8, col = nt * 8 + 2 * t;
++            if (r_a < m) {
++                float* dst = ys_out + ((size_t)(r0 + r_a) * NV + hv) * DV + dv0 + col;
++                dst[0] = bf(o[nt][0]);
++                dst[1] = bf(o[nt][1]);
++            }
++            if (r_b < m) {
++                float* dst = ys_out + ((size_t)(r0 + r_b) * NV + hv) * DV + dv0 + col;
++                dst[0] = bf(o[nt][2]);
++                dst[1] = bf(o[nt][3]);
++            }
++        }
++        __syncthreads();
++
++        for (int i = tid; i < C * 32; i += 128) {
++            int r = i >> 5, col4 = (i & 31) * 4;
++            float sc = (r < m) ? expf(p_end - P_s[r]) : 0.f;
++            float4 kv = (r < m) ? *reinterpret_cast<const float4*>(kn + ((size_t)(r0 + r) * NK + hk) * DK + col4)
++                                : make_float4(0.f, 0.f, 0.f, 0.f);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[r][col4])     = __floats2bfloat162_rn(kv.x * sc, kv.y * sc);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[r][col4 + 2]) = __floats2bfloat162_rn(kv.z * sc, kv.w * sc);
++        }
++        __syncthreads();
++        const int dk_w = warp * 32;
++        #pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            const int dv_r = mt * 16;
++            float sn[4][4];
++            #pragma unroll
++            for (int nt = 0; nt < 4; ++nt) {
++                const int col = dk_w + nt * 8 + 2 * t;
++                sn[nt][0] = g_end * S_s[dv_r + gq][col];
++                sn[nt][1] = g_end * S_s[dv_r + gq][col + 1];
++                sn[nt][2] = g_end * S_s[dv_r + gq + 8][col];
++                sn[nt][3] = g_end * S_s[dv_r + gq + 8][col + 1];
++            }
++            for (int k0 = 0; k0 < m; k0 += 16) {
++                uint32_t a0 = pack_bf2(D_s[k0 + 2 * t][dv_r + gq],         D_s[k0 + 2 * t + 1][dv_r + gq]);
++                uint32_t a1 = pack_bf2(D_s[k0 + 2 * t][dv_r + gq + 8],     D_s[k0 + 2 * t + 1][dv_r + gq + 8]);
++                uint32_t a2 = pack_bf2(D_s[k0 + 2 * t + 8][dv_r + gq],     D_s[k0 + 2 * t + 9][dv_r + gq]);
++                uint32_t a3 = pack_bf2(D_s[k0 + 2 * t + 8][dv_r + gq + 8], D_s[k0 + 2 * t + 9][dv_r + gq + 8]);
++                #pragma unroll
++                for (int nt = 0; nt < 4; ++nt) {
++                    const int n0 = dk_w + nt * 8;
++                    uint32_t b0 = pack_bf2(T_s[k0 + 2 * t][n0 + gq],     T_s[k0 + 2 * t + 1][n0 + gq]);
++                    uint32_t b1 = pack_bf2(T_s[k0 + 2 * t + 8][n0 + gq], T_s[k0 + 2 * t + 9][n0 + gq]);
++                    mma_bf16(sn[nt], a0, a1, a2, a3, b0, b1);
++                }
++            }
++            #pragma unroll
++            for (int nt = 0; nt < 4; ++nt) {
++                const int col = dk_w + nt * 8 + 2 * t;
++                S_s[dv_r + gq][col]         = sn[nt][0];
++                S_s[dv_r + gq][col + 1]     = sn[nt][1];
++                S_s[dv_r + gq + 8][col]     = sn[nt][2];
++                S_s[dv_r + gq + 8][col + 1] = sn[nt][3];
++                *reinterpret_cast<__nv_bfloat162*>(&S_bf[dv_r + gq][col])     = __floats2bfloat162_rn(sn[nt][0], sn[nt][1]);
++                *reinterpret_cast<__nv_bfloat162*>(&S_bf[dv_r + gq + 8][col]) = __floats2bfloat162_rn(sn[nt][2], sn[nt][3]);
++            }
++        }
++        __syncthreads();
++    }
++
++    for (int i = tid; i < 32 * 32; i += 128) {
++        int r = i >> 5, col4 = (i & 31) * 4;
++        *reinterpret_cast<float4*>(state_out + sbase + (size_t)r * DK + col4) = *reinterpret_cast<float4*>(&S_s[r][col4]);
++    }
++}
++}  // namespace fn_gdn_wy
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_wy_prep(
++        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
++        const float* __restrict__ gb, int row_off, int rows,
++        __nv_bfloat16* __restrict__ W_out, __nv_bfloat16* __restrict__ U_out,
++        __nv_bfloat16* __restrict__ M_out, float* __restrict__ P_out) {
++    fn_gdn_wy::prep<16, TF_FLASHNEXT_NV>(qn, kn, v, gb, row_off, rows, W_out, U_out, M_out, P_out);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_wy_prep_h8(
++        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
++        const float* __restrict__ gb, int row_off, int rows,
++        __nv_bfloat16* __restrict__ W_out, __nv_bfloat16* __restrict__ U_out,
++        __nv_bfloat16* __restrict__ M_out, float* __restrict__ P_out) {
++    fn_gdn_wy::prep<8, TF_FLASHNEXT_NV / 2>(qn, kn, v, gb, row_off, rows, W_out, U_out, M_out, P_out);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_wy_state(
++        const float* __restrict__ qn, const float* __restrict__ kn,
++        const __nv_bfloat16* __restrict__ W_in, const __nv_bfloat16* __restrict__ U_in,
++        const __nv_bfloat16* __restrict__ M_in, const float* __restrict__ P_in,
++        const float* state_in, float* state_out, int row_off, int rows, float* __restrict__ ys_out) {
++    fn_gdn_wy::state_pass<16, TF_FLASHNEXT_NV>(qn, kn, W_in, U_in, M_in, P_in, state_in, state_out, row_off, rows, ys_out);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_wy_state_h8(
++        const float* __restrict__ qn, const float* __restrict__ kn,
++        const __nv_bfloat16* __restrict__ W_in, const __nv_bfloat16* __restrict__ U_in,
++        const __nv_bfloat16* __restrict__ M_in, const float* __restrict__ P_in,
++        const float* state_in, float* state_out, int row_off, int rows, float* __restrict__ ys_out) {
++    fn_gdn_wy::state_pass<8, TF_FLASHNEXT_NV / 2>(qn, kn, W_in, U_in, M_in, P_in, state_in, state_out, row_off, rows, ys_out);
++}
+diff --git a/zig/kernels/cuda/flashnext_pages.cuh b/zig/kernels/cuda/flashnext_pages.cuh
+index b25aed8..8319bb5 100644
+--- a/zig/kernels/cuda/flashnext_pages.cuh
++++ b/zig/kernels/cuda/flashnext_pages.cuh
+@@ -5,7 +5,15 @@ struct Pg {
+     int ptok;       // positions a page holds, a multiple of four: no pooled block straddles two
+ };
+ 
++__device__ __forceinline__ bool pg_kv8(const Pg& pg) { return pg.ptok < 0; }
++__device__ __forceinline__ int pg_ptok(const Pg& pg) { return pg.ptok < 0 ? -pg.ptok : pg.ptok; }
++
+ // Row p's element in a paged cache of `row`-element rows, `per` rows a page: its page's start, then its own row.
+ __device__ __forceinline__ long long page_row(const Pg& pg, int p, int per, int row) {
+     return static_cast<long long>(pg.pt[p / per]) * pg.ps + static_cast<long long>(p % per) * row;
+ }
++
++// Page byte offset of position p in an FP8 paged KV cache (`pg.ps` is page_bytes / 2).
++__device__ __forceinline__ long long page_byte(const Pg& pg, int p, int per) {
++    return static_cast<long long>(pg.pt[p / per]) * (pg.ps * 2LL);
++}
+diff --git a/zig/kernels/cuda/flashnext_qsa_tile.cuh b/zig/kernels/cuda/flashnext_qsa_tile.cuh
+index 5ead983..d980fb4 100644
+--- a/zig/kernels/cuda/flashnext_qsa_tile.cuh
++++ b/zig/kernels/cuda/flashnext_qsa_tile.cuh
+@@ -36,7 +36,7 @@ __device__ __forceinline__ void scores_body(const __nv_bfloat16* __restrict__ IQ
+     __syncthreads();
+     if (b >= cmax) return;
+     Stack st[R][HI];
+-    const __nv_bfloat16* kb = POOLED + (PAGED ? page_row(pg, b, pg.ptok / RATIO, DI) : static_cast<long long>(b) * DI);
++    const __nv_bfloat16* kb = POOLED + (PAGED ? page_row(pg, b, pg_ptok(pg) / RATIO, DI) : static_cast<long long>(b) * DI);
+ #pragma unroll
+     for (int half = 0; half < 2; ++half) {
+         float k[16][4];                                   // the 16 lanes l (bit 0 == half) a half's leaves read
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 19d4f90..b293e8d 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -340,6 +340,45 @@ pub fn Pass(comptime Tri: type) type {
+ 
+         /// fn_gdn_rows over `rows` rows from `state`, in place or (state_out) to fn_gdn_rows_to's; readouts into ys.
+         fn gdnChain(self: *Self, g: *const Gdn, h: Heads, gq: u64, gk: u64, gv: u64, ggb: u64, state: u64, state_out: u64, rows: usize, ys: u64) !void {
++            if (self.k.sm_count >= 80 and self.k.forms.gdn_fused and !self.k.forms.gdn_chain_tpr and rows >= 128) {
++                const max_super: usize = 4096;
++                const first_n = @min(rows, max_super);
++                const max_chunks = (first_n + 63) / 64;
++                const nv_u: usize = @intCast(h.nv);
++                const w_bytes = max_chunks * nv_u * 64 * gdn.dk * 2;
++                const u_bytes = max_chunks * nv_u * 64 * gdn.dv * 2;
++                const m_bytes = max_chunks * nv_u * 64 * 64 * 2;
++                const p_bytes = max_chunks * nv_u * 64 * 4;
++                const need = w_bytes + u_bytes + m_bytes + p_bytes;
++                const avail = (self.s.cap * self.s.slots + self.s.slots) * dims * 4;
++                if (need <= avail) {
++                    const w_ptr = self.s.y;
++                    const u_ptr = w_ptr + w_bytes;
++                    const m_ptr = u_ptr + u_bytes;
++                    const p_ptr = m_ptr + m_bytes;
++                    const dst_state = if (state_out != 0) state_out else state;
++                    var off: usize = 0;
++                    while (off < rows) {
++                        const sn = @min(max_super, rows - off);
++                        const n_chunks = (sn + 63) / 64;
++                        var pa: cuda.Args = .{};
++                        for ([_]u64{ gq, gk, gv, ggb }) |v| pa.add(v);
++                        pa.add(cint(off));
++                        pa.add(cint(sn));
++                        for ([_]u64{ w_ptr, u_ptr, m_ptr, p_ptr }) |v| pa.add(v);
++                        try cuda.launch.launch(g.wy_prep, .{ .grid = .{ .x = @intCast(n_chunks), .y = h.nv }, .block = .{ .x = 128 }, .shared = Gdn.wy_prep_smem }, self.stream, &pa);
++
++                        var sa: cuda.Args = .{};
++                        for ([_]u64{ gq, gk, w_ptr, u_ptr, m_ptr, p_ptr, if (off == 0) state else dst_state, dst_state }) |v| sa.add(v);
++                        sa.add(cint(off));
++                        sa.add(cint(sn));
++                        sa.add(ys);
++                        try cuda.launch.launch(g.wy_state, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 32 }, .block = .{ .x = 128 }, .shared = Gdn.wy_state_smem }, self.stream, &sa);
++                        off += sn;
++                    }
++                    return;
++                }
++            }
+             var a: cuda.Args = .{};
+             a.add(gq);
+             a.add(gk);
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index eac17b3..76cd613 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -20,10 +20,15 @@ pub const Gdn = struct {
+     fused_q8: cuda.Function,
+     norm: cuda.Function,
+     norm_q8: cuda.Function,
++    wy_prep: cuda.Function,
++    wy_state: cuda.Function,
++
++    pub const wy_prep_smem: u32 = 16384 + 16384 + 16384 + 512; // 49,664 B
++    pub const wy_state_smem: u32 = 16384 + 8192 + 4096 + 16384 + 256; // 45,312 B
+ 
+     /// The entry point of `field` for the full heads (suffix "") or a twin set (suffix "_h8").
+     pub fn symbol(comptime field: []const u8, comptime suffix: [:0]const u8) [:0]const u8 {
+-        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .fused_q8 = "fn_gdn_fused", .norm = "fn_gdn_norm", .norm_q8 = "fn_gdn_norm" };
++        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .fused_q8 = "fn_gdn_fused", .norm = "fn_gdn_norm", .norm_q8 = "fn_gdn_norm", .wy_prep = "fn_gdn_wy_prep", .wy_state = "fn_gdn_wy_state" };
+         if (comptime std.mem.eql(u8, field, "fused_q8")) return "fn_gdn_fused" ++ suffix ++ "_q8";
+         if (comptime std.mem.eql(u8, field, "norm_q8")) return "fn_gdn_norm" ++ suffix ++ "_q8";
+         return @field(names, field) ++ suffix;
+@@ -35,6 +40,8 @@ pub const Gdn = struct {
+         try g.chain_tpr.allowDynamicShared(chain_tpr_smem);
+         try g.fused.allowDynamicShared(gdn_fused_smem);
+         try g.fused_q8.allowDynamicShared(gdn_fused_smem);
++        try g.wy_prep.allowDynamicShared(wy_prep_smem);
++        try g.wy_state.allowDynamicShared(wy_state_smem);
+         return g;
+     }
+ };
+diff --git a/zig/src/families/flashnext/cuda_kv_lanes.zig b/zig/src/families/flashnext/cuda_kv_lanes.zig
+index d40c89f..df93639 100644
+--- a/zig/src/families/flashnext/cuda_kv_lanes.zig
++++ b/zig/src/families/flashnext/cuda_kv_lanes.zig
+@@ -59,9 +59,13 @@ pub const Head = struct { draft_n: usize, rows: usize };
+ 
+ /// Fixed: lane table and `extra` (image rows); paged: attention caches (head's too); run: states; no snapshot slots.
+ pub fn layout(capacity: usize, tokens: usize, head: ?Head, extra: usize) kv.Layout {
++    return layoutMode(capacity, tokens, head, extra, false);
++}
++
++pub fn layoutMode(capacity: usize, tokens: usize, head: ?Head, extra: usize, kv8: bool) kv.Layout {
+     const layers = wt.attn_n + @intFromBool(head != null);
+     const run = seqRunBytes() + if (head) |h| mtp.Draft.runBytes(h.draft_n, h.rows) else 0;
+-    return .{ .fixed_bytes = mostPages(capacity, tokens) * 4 + extra, .token_bytes = pages.pageBytesOf(tokens, layers) / tokens, .page_tokens = @intCast(tokens), .snap_bytes = 0, .run_bytes = run };
++    return .{ .fixed_bytes = mostPages(capacity, tokens) * 4 + extra, .token_bytes = pages.pageBytesOfMode(tokens, layers, kv8) / tokens, .page_tokens = @intCast(tokens), .snap_bytes = 0, .run_bytes = run };
+ }
+ 
+ /// Where a stream's caches came from: no pool, the one stream on its own caches beside a pool, or a pool lane.
+@@ -72,6 +76,8 @@ pub const State = struct {
+     pool: ?*Pool = null,
+     layout: ?kv.Layout = null,
+     head: ?Head = null,
++    engine_paged: bool = false,
++    kv8: bool = false,
+     paged_only: bool = false,
+     own_busy: bool = false,
+ 
+@@ -117,17 +123,22 @@ pub const Pool = struct {
+     layout: kv.Layout,
+     capacity: usize,
+     head: ?Head,
++    kv8: bool = false,
+     pool: kv.Pool,
+     arena: @import("cuda_kv_arena.zig").Arena,
+     lanes: []Lane,
+ 
+     /// `streams` lanes and `count` pages of layout `l`, made and touched now; a lane holds only its table idle.
+     pub fn init(gpa: std.mem.Allocator, e: *prompt.Engine, l: kv.Layout, capacity: usize, head: ?Head, streams: usize, count: usize) !*Pool {
+-        return initOn(gpa, e, l, capacity, head, streams, count, null, null);
++        return initOnMode(gpa, e, l, capacity, head, streams, count, null, null, false);
+     }
+ 
+     /// As init, the arena from pieces on `device` (null: one cuMemAlloc), with `io` mapped ahead on its own thread.
+     pub fn initOn(gpa: std.mem.Allocator, e: *prompt.Engine, l: kv.Layout, capacity: usize, head: ?Head, streams: usize, count: usize, device: ?cuda.abi.Device, io: ?std.Io) !*Pool {
++        return initOnMode(gpa, e, l, capacity, head, streams, count, device, io, false);
++    }
++
++    pub fn initOnMode(gpa: std.mem.Allocator, e: *prompt.Engine, l: kv.Layout, capacity: usize, head: ?Head, streams: usize, count: usize, device: ?cuda.abi.Device, io: ?std.Io, kv8: bool) !*Pool {
+         if (!pages.valid(l.page_tokens) or capacity > prompt.max_tokens or count > @as(usize, std.math.maxInt(c_int)) + 1) return error.BadFlashNextKvPages;
+         const page_bytes = try std.math.mul(usize, @intCast(l.token_bytes), l.page_tokens);
+         if (page_bytes == 0) return error.BadFlashNextKvPages;
+@@ -137,7 +148,7 @@ pub const Pool = struct {
+         // pieces mapped as the lanes first use them: memory no stream has taken stays free at load
+         var arena = try @import("cuda_kv_arena.zig").Arena.alloc(gpa, e.driver, try std.math.mul(usize, count, page_bytes), device, io);
+         errdefer arena.free();
+-        p.* = .{ .gpa = gpa, .e = e, .layout = l, .capacity = capacity, .head = head, .pool = try kv.Pool.init(gpa, count, page_bytes), .arena = arena, .lanes = &.{} };
++        p.* = .{ .gpa = gpa, .e = e, .layout = l, .capacity = capacity, .head = head, .kv8 = kv8, .pool = try kv.Pool.init(gpa, count, page_bytes), .arena = arena, .lanes = &.{} };
+         errdefer p.pool.deinit();
+         p.lanes = try gpa.alloc(Lane, streams);
+         errdefer gpa.free(p.lanes);
+@@ -161,7 +172,7 @@ pub const Pool = struct {
+         const d = p.e.driver;
+         var table = try cuda.DeviceBuffer.alloc(d, mostPages(p.capacity, p.layout.page_tokens) * 4);
+         errdefer table.free();
+-        const paged: pages.Paged = .{ .base = p.arena.buf.ptr, .table = table, .ids = &.{}, .tokens = p.layout.page_tokens, .own_ids = false, .layers = wt.attn_n + @intFromBool(p.head != null) };
++        const paged: pages.Paged = .{ .base = p.arena.buf.ptr, .table = table, .ids = &.{}, .tokens = p.layout.page_tokens, .own_ids = false, .layers = wt.attn_n + @intFromBool(p.head != null), .kv8 = p.kv8 };
+         const conv = try gpa.alloc(cuda.DeviceBuffer, wt.linear_n);
+         errdefer gpa.free(conv);
+         const state = try gpa.alloc(cuda.DeviceBuffer, wt.linear_n);
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 65c8b6d..4e50ae7 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -43,8 +43,10 @@ pub fn Namespace(comptime Tri: type) type {
+         pub const windowRows = kvl.windowRows;
+         pub fn attach(p: *anyopaque, streams: u32, count: usize) !void {
+             const own = of(p);
+-            own.kv.pool = try kvl.Pool.initOn(own.gpa, own.engine, own.kv.layout.?, own.context, own.kv.head, streams, count, own.device, own.io);
+-            own.kv.paged_only = kvl.pagedOnly() and streams > 0;
++            const paged_only = own.kv.engine_paged or (kvl.pagedOnly() and streams > 0);
++            const pool_lanes = if (paged_only) streams + 1 else streams;
++            own.kv.pool = try kvl.Pool.initOnMode(own.gpa, own.engine, own.kv.layout.?, own.context, own.kv.head, pool_lanes, count, own.device, own.io, own.kv.kv8);
++            own.kv.paged_only = paged_only;
+         }
+         pub fn fits(p: *anyopaque, rows: u32, max_tokens: u32) bool {
+             return of(p).kv.fits(rows, max_tokens);
+@@ -94,6 +96,8 @@ pub fn Namespace(comptime Tri: type) type {
+             follow: ?*const fn (*anyopaque) anyerror!void = null,
+             /// TF_FLASHNEXT_KV_PAGES: the streams beside the first take pages of one pool (null: their own caches).
+             layout: ?@import("core").kv_pool.Layout = null,
++            /// TF_FLASHNEXT_KV_PAGES_ALL=1 (or TF_FLASHNEXT_KV8=1): every stream including stream 0 takes pool pages.
++            engine_paged: bool = false,
+         };
+         /// Device bytes of the checkpoint: the n-gram tables stay mapped, the MTP head counts; 0 if unread.
+         pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 05b39df..5bb2c3f 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -37,7 +37,10 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     if (o.slide and (mode != .affine or o.tp != 1)) return error.UnsupportedLearningFormat;
+     if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
+     const page_tokens = try @import("cuda_kv_lanes.zig").paging();
++    const kv8 = @import("cuda_pages.zig").kv8Enabled();
++    if (kv8 and page_tokens == 0) return error.FlashNextPagesUnsupported;
+     if (page_tokens > 0 and (o.slide or captured != null)) return error.FlashNextPagesUnsupported;
++    const engine_paged = page_tokens > 0 and (@import("cuda_kv_lanes.zig").pagedOnly() or kv8);
+     // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
+     const Draft = @import("cuda_mtp_draft.zig").Draft;
+     const late_fits = o.tp == 1;
+@@ -130,9 +133,12 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
+     if (page_tokens > 0) {
+         // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
++        own.kv.engine_paged = engine_paged;
++        own.kv.kv8 = kv8;
+         own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
+         const head_bytes = if (own.head) |h| mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads) else 0;
+-        own.kv.layout = @import("cuda_kv_lanes.zig").layout(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes);
++        own.kv.layout = @import("cuda_kv_lanes.zig").layoutMode(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes, kv8);
++        if (kv8) std.log.info("flashnext: FP8 E4M3 paged KV cache enabled ({d} B/tok across {d} attn layers, indexer keys BF16)", .{ own.kv.layout.?.token_bytes, @import("cuda_prompt_wt.zig").attn_n + @intFromBool(own.head != null) });
+     }
+     if (own.ranks) |r| try load_cache.finishAfter(.{ r, std.math.maxInt(u64) }, ranks.Session.room) else load_cache.finish();
+     // the weights are in: the n-gram table into the page cache behind them, so the first prompt finds its rows in RAM
+@@ -141,6 +147,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
+     return .{
+         .layout = own.kv.layout,
++        .engine_paged = engine_paged,
++        .free_streams = if (engine_paged) 1 else 0,
+         .vision = own.vision,
+         .backend = own.backend(),
+         .facts = facts,
+diff --git a/zig/src/families/flashnext/cuda_pages.zig b/zig/src/families/flashnext/cuda_pages.zig
+index 0432de9..3acfe55 100644
+--- a/zig/src/families/flashnext/cuda_pages.zig
++++ b/zig/src/families/flashnext/cuda_pages.zig
+@@ -6,9 +6,16 @@ const wt = @import("cuda_prompt_wt.zig");
+ const Pg = @import("cuda_glue.zig").Pg;
+ 
+ const kv_row = wt.kv_heads * wt.head_dim * 2;
++const kv8_row = wt.kv_heads * wt.head_dim; // 1 byte/elem FP8 E4M3
++const kv8_scale_row = wt.kv_heads * 4;     // 1 FP32 scale per KV head per token
+ const index_row = wt.index_dim * 2;
+ const ratio = wt.index_ratio;
+ 
++/// TF_FLASHNEXT_KV8=1: store paged K and V as FP8 E4M3 + per-head-token FP32 scale (indexer keys stay BF16).
++pub fn kv8Enabled() bool {
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_KV8", false) catch false;
++}
++
+ pub const Part = enum { key, value, index, pooled };
+ 
+ /// Bytes one row of `part` takes: a position's (a block's for pooled).
+@@ -31,9 +38,16 @@ pub fn rows(part: Part, tokens: usize) usize {
+     return if (part == .pooled) tokens / ratio else tokens;
+ }
+ 
+-/// Bytes one attention layer's share of a page takes.
++/// Bytes one attention layer's share of a page takes (BF16).
+ pub fn layerBytes(tokens: usize) usize {
+-    return tokens * (2 * kv_row + index_row) + tokens / ratio * index_row;
++    return layerBytesMode(tokens, false);
++}
++
++/// Bytes one attention layer's share of a page takes (`kv8`: FP8 E4M3 K/V + FP32 scales, BF16 indexer keys).
++pub fn layerBytesMode(tokens: usize, kv8: bool) usize {
++    if (!kv8) return tokens * (2 * kv_row + index_row) + tokens / ratio * index_row;
++    const kv_part = tokens * (kv8_row + kv8_scale_row);
++    return 2 * kv_part + tokens * index_row + tokens / ratio * index_row;
+ }
+ 
+ /// Bytes a page takes: every attention layer's share.
+@@ -46,14 +60,23 @@ pub fn pageBytesOf(tokens: usize, layers: usize) usize {
+     return layers * layerBytes(tokens);
+ }
+ 
+-/// Where `part` of attention layer `layer` starts inside a page.
++pub fn pageBytesOfMode(tokens: usize, layers: usize, kv8: bool) usize {
++    return layers * layerBytesMode(tokens, kv8);
++}
++
++/// Where `part` of attention layer `layer` starts inside a page (BF16).
+ pub fn offset(tokens: usize, layer: usize, part: Part) usize {
+-    const at = layer * layerBytes(tokens);
++    return offsetMode(tokens, layer, part, false);
++}
++
++pub fn offsetMode(tokens: usize, layer: usize, part: Part, kv8: bool) usize {
++    const at = layer * layerBytesMode(tokens, kv8);
++    const kv_span = if (kv8) tokens * (kv8_row + kv8_scale_row) else tokens * kv_row;
+     return at + switch (part) {
+         .key => 0,
+-        .value => tokens * kv_row,
+-        .index => 2 * tokens * kv_row,
+-        .pooled => 2 * tokens * kv_row + tokens * index_row,
++        .value => kv_span,
++        .index => 2 * kv_span,
++        .pooled => 2 * kv_span + tokens * index_row,
+     };
+ }
+ 
+@@ -99,15 +122,22 @@ pub const Paged = struct {
+     arena: ?cuda.DeviceBuffer = null,
+     /// Attention layers a page holds: the model's, and the MTP head's after them in a pool's pages.
+     layers: usize = wt.attn_n,
++    /// FP8 E4M3 K/V with per-head-token FP32 scales (encoded as negative `ptok` in `Pg`).
++    kv8: bool = false,
+     stream: ?cuda.Stream = null,
+ 
+     pub fn pg(p: *const Paged) Pg {
+-        return .{ .pt = p.table.ptr, .ps = @intCast(pageBytesOf(p.tokens, p.layers) / 2), .ptok = @intCast(p.tokens) };
++        const tok: i32 = @intCast(p.tokens);
++        return .{
++            .pt = p.table.ptr,
++            .ps = @intCast(pageBytesOfMode(p.tokens, p.layers, p.kv8) / 2),
++            .ptok = if (p.kv8) -tok else tok,
++        };
+     }
+ 
+     /// `part` of attention layer `layer` in page 0: the cache pointer a kernel takes beside pg().
+     pub fn at(p: *const Paged, layer: usize, part: Part) u64 {
+-        return p.base + offset(p.tokens, layer, part);
++        return p.base + offsetMode(p.tokens, layer, part, p.kv8);
+     }
+ 
+     /// Byte address of row `row` of `part` of `layer` (a position, or a block for pooled).
+diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
+index 01acc62..8d5b8da 100644
+--- a/zig/src/families/flashnext/cuda_snap.zig
++++ b/zig/src/families/flashnext/cuda_snap.zig
+@@ -109,6 +109,7 @@ fn parts(seq: *prompt.Seq, d: ?*Draft, at: usize, out: *[max_parts]W.Part, of: *
+             // the model's caches on the stream's pages; the head's too in a pool lane (the layer after the model's)
+             const head = pi >= 7 and d != null and d.?.pg.pt != 0;
+             if ((pi >= 2 and pi < 6) or head) if (seq.paged) |*pg| {
++                if (pg.kv8) return error.SnapShape;
+                 const part: pages.Part = @fromBackingInt(@intCast(if (head) pi - 7 else pi - 2));
+                 const row = if (head) pages.rowBytes(part) else pages.rowBytesFor(part, seq.heads);
+                 if (row != p.row) return error.SnapShape;
+diff --git a/zig/src/native/cuda_kv_pool.zig b/zig/src/native/cuda_kv_pool.zig
+index 4315e5b..b6914dc 100644
+--- a/zig/src/native/cuda_kv_pool.zig
++++ b/zig/src/native/cuda_kv_pool.zig
+@@ -88,8 +88,9 @@ test "a pool's census is in tokens, and a run shows only where the family needs
+ /// The plan's view of a wrapped family: drafter buffers join the fixed part; no free stream pays its window first.
+ pub fn served(l: ?kv_pool.Layout, free_streams: u32, family_bytes: u64, stream_bytes: u64, room: u64) struct { layout: ?kv_pool.Layout, room: u64 } {
+     var out = l orelse return .{ .layout = null, .room = room };
+-    out.fixed_bytes += stream_bytes -| family_bytes;
+-    return .{ .layout = out, .room = if (free_streams == 0) room -| stream_bytes else room };
++    const extra = stream_bytes -| family_bytes;
++    out.fixed_bytes += extra;
++    return .{ .layout = out, .room = if (free_streams == 0) room -| stream_bytes else room -| extra };
+ }
+ 
+ test "a wrapped family's plan: drafter buffers a stream, a first window without a free stream" {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 93a4e0e..9de8b0a 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -315,6 +315,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_FUSED_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_ATTN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_KV8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (FP8 E4M3 paged KV cache with BF16 indexer keys; default 0)" },
+     .{ .name = "TF_FLASHNEXT_WARM_AHEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_TABLE_WARM", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_GATHER_EARLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: one pooled n-gram gather a shared pass; default 0)" },
+-- 
+2.43.0
+

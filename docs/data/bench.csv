@@ -1,38 +1,46 @@
 mode,suite,concurrency,temp,prompt_tokens,decode_tok_s,agg_tok_s,per_req_tok_s,prefill_tok_s,ttft_s,vram_gib,par,ctx,chunk_solo,notes
-dflash2,math_t0_induction,1,0.0,55,620.3,620.3,620.3,,0.031,23.27,8,65536,4096,carbon-v5-rtx median-of-3 (peak 623.7)
-dflash2,math_t0_bench_rtx_c1,1,0.0,,589.1,574.6,589.1,,0.045,23.27,8,65536,4096,carbon-v5-rtx bench_rtx_c1 (tpr 4.92)
-dflash2,code_t0_bench_rtx_c1,1,0.0,,524.4,504.1,524.4,,0.039,23.27,8,65536,4096,carbon-v5-rtx bench_rtx_c1 (tpr 4.27)
-dflash2,code_t1_bench_rtx_c1,1,1.0,,453.3,438.3,453.3,,0.039,23.27,8,65536,4096,carbon-v5-rtx bench_rtx_c1 (tpr 3.85)
-dflash2,prose_t0_bench_rtx_c1,1,0.0,,249.6,245.3,249.6,,0.039,23.27,8,65536,4096,carbon-v5-rtx bench_rtx_c1 (tpr 2.06)
-dflash2,prose_t1_bench_rtx_c1,1,1.0,,224.6,220.9,224.6,,0.039,23.27,8,65536,4096,carbon-v5-rtx bench_rtx_c1 (tpr 1.88)
-dflash2,code_t0,4,0.0,,,712.6,187.6,,,23.27,8,65536,4096,carbon-v5-rtx
-dflash2,prose_t0,4,0.0,,,424.8,109.3,,,23.27,8,65536,4096,carbon-v5-rtx
-dflash2,code_t0,8,0.0,,,779.3,114.2,,,23.27,8,65536,4096,carbon-v5-rtx
-dflash2,prose_t0,8,0.0,,,600.1,80.0,,,23.27,8,65536,4096,carbon-v5-rtx
-dflash2,prefill_2k,1,0.0,2049,,,,14400,0.144,23.27,8,65536,4096,carbon-v5-rtx cold prefill
-dflash2,prefill_8k,1,0.0,8202,,,,14560,0.568,23.27,8,65536,4096,carbon-v5-rtx cold prefill
-dflash2,prefill_32k,1,0.0,32772,,,,14861,2.218,23.27,8,65536,4096,carbon-v5-rtx cold prefill
-mtp,math_t0,1,0.0,55,335.6,335.6,335.6,,,22.84,12,65536,4096,carbon-v5-rtx median-of-3 (peak 341.9)
-mtp,code_t0,1,0.0,49,302.9,302.9,302.9,,,22.84,12,65536,4096,carbon-v5-rtx median-of-3
-mtp,code_t1,1,1.0,,293.4,293.4,293.4,,,22.84,12,65536,4096,carbon-v5-rtx median-of-3
-mtp,prose_t0,1,0.0,44,263.9,263.9,263.9,,,22.84,12,65536,4096,carbon-v5-rtx median-of-3
-mtp,prose_t1,1,1.0,,237.7,237.7,237.7,,,22.84,12,65536,4096,carbon-v5-rtx median-of-3
-mtp,code_t0,4,0.0,,,614.3,157.8,,,22.84,12,65536,4096,carbon-v5-rtx
-mtp,prose_t0,4,0.0,,,461.6,118.6,,,22.84,12,65536,4096,carbon-v5-rtx
-mtp,code_t0,8,0.0,,,947.7,122.7,,,22.84,12,65536,4096,carbon-v5-rtx
-mtp,prose_t0,8,0.0,,,740.4,95.3,,,22.84,12,65536,4096,carbon-v5-rtx
-mtp,code_t0,12,0.0,,,1204.7,102.8,,,22.84,12,65536,4096,carbon-v5-rtx peak aggregate
-mtp,prose_t0,12,0.0,,,974.6,83.5,,,22.84,12,65536,4096,carbon-v5-rtx
-mtp,prefill_2k,1,0.0,2294,,,,8475,0.271,22.84,12,65536,4096,carbon-v5-rtx cold prefill (incl 4 dec tok)
-mtp,prefill_8k,1,0.0,9654,,,,12807,0.754,22.84,12,65536,4096,carbon-v5-rtx cold prefill
-mtp,prefill_32k,1,0.0,40644,,,,15479,2.626,22.84,12,65536,4096,carbon-v5-rtx cold prefill
-plain,math_t0,1,0.0,55,176.1,176.1,176.1,,,23.49,4,65536,8192,carbon-v5-rtx DECODE_GRAPH=1 (+89% vs baseline)
-plain,code_t0,1,0.0,49,177.0,177.0,177.0,,,23.49,4,65536,8192,carbon-v5-rtx DECODE_GRAPH=1
-plain,code_t1,1,1.0,,176.0,176.0,176.0,,,23.49,4,65536,8192,carbon-v5-rtx DECODE_GRAPH=1
-plain,prose_t0,1,0.0,44,177.0,177.0,177.0,,,23.49,4,65536,8192,carbon-v5-rtx DECODE_GRAPH=1
-plain,prose_t1,1,1.0,,175.5,175.5,175.5,,,23.49,4,65536,8192,carbon-v5-rtx DECODE_GRAPH=1
-plain,code_t0,4,0.0,,,590.7,147.9,,,23.49,4,65536,8192,carbon-v5-rtx
-plain,prose_t0,4,0.0,,,573.3,143.4,,,23.49,4,65536,8192,carbon-v5-rtx
-plain,prefill_2k,1,0.0,2294,,,,12084,0.190,23.49,4,65536,8192,carbon-v5-rtx cold prefill
-plain,prefill_8k,1,0.0,9654,,,,15079,0.640,23.49,4,65536,8192,carbon-v5-rtx cold prefill
-plain,prefill_32k,1,0.0,40644,,,,16322,2.490,23.49,4,65536,8192,carbon-v5-rtx cold prefill
+dflash2,math_t0_bench_rtx_c1,1,0.0,,575.2,564.3,575.2,,0.035,23.28,8,131072,4096,carbon-v6-rtx KV8=1 KV_PAGES=512 (tpr 4.70; 5.17 GiB pool)
+dflash2,code_t0_bench_rtx_c1,1,0.0,,519.1,501.6,519.1,,0.034,23.28,8,131072,4096,carbon-v6-rtx KV8=1 KV_PAGES=512 (tpr 4.10)
+dflash2,code_t1_bench_rtx_c1,1,1.0,,450.5,437.8,450.5,,0.034,23.28,8,131072,4096,carbon-v6-rtx KV8=1 KV_PAGES=512 (tpr 3.66)
+dflash2,prose_t0_bench_rtx_c1,1,0.0,,252.1,248.2,252.1,,0.034,23.28,8,131072,4096,carbon-v6-rtx KV8=1 KV_PAGES=512 (tpr 1.99)
+dflash2,prose_t1_bench_rtx_c1,1,1.0,,226.5,223.4,226.5,,0.034,23.28,8,131072,4096,carbon-v6-rtx KV8=1 KV_PAGES=512 (tpr 1.85)
+dflash2,code_t0,8,0.0,,,829.4,126.9,,0.155,23.28,8,131072,4096,carbon-v6-rtx KV8=1 128K PAR=8 (+6.4% over v5 64K)
+dflash2,code_t1,8,1.0,,,807.6,117.2,,0.155,23.28,8,131072,4096,carbon-v6-rtx KV8=1 128K PAR=8
+dflash2,prose_t0,8,0.0,,,690.7,97.5,,0.154,23.28,8,131072,4096,carbon-v6-rtx KV8=1 128K PAR=8
+dflash2,prose_t1,8,1.0,,,660.6,95.9,,0.154,23.28,8,131072,4096,carbon-v6-rtx KV8=1 128K PAR=8
+dflash2,prefill_2k,1,0.0,2049,,,,17346,0.119,23.28,8,131072,4096,carbon-v6-rtx WY GDN + KV8=1 cold prefill
+dflash2,prefill_8k,1,0.0,8202,,,,17423,0.474,23.28,8,131072,4096,carbon-v6-rtx WY GDN + KV8=1 cold prefill
+dflash2,prefill_32k,1,0.0,32772,,,,17496,1.884,23.28,8,131072,4096,carbon-v6-rtx WY GDN + KV8=1 cold prefill (+31.8% vs v4)
+dflash2,long_ctx_c8_stress,8,0.0,177177,,,,13261,13.36,23.28,8,131072,4096,carbon-v6-rtx 8x22147 tok concurrent needle 8/8 exact
+dflash2,needle_115k,1,0.0,115776,,,,13866,8.35,23.28,8,131072,4096,carbon-v6-rtx 115K single-stream needle exact
+dflash2-256k,needle_220k,1,0.0,220976,,,,11813,18.71,22.54,8,262144,2048,carbon-v6-rtx 220K single-stream needle exact (6.23 GiB pool)
+dflash2-256k,code_t0,8,0.0,,,744.1,114.6,,0.167,22.54,8,262144,2048,carbon-v6-rtx KV8=1 256K PAR=8 (CHUNK=2048)
+dflash2-bf16,math_t0_bench_rtx_c1,1,0.0,,632.3,616.9,632.3,,0.041,23.27,8,65536,4096,carbon-v6-rtx BF16 peak c=1 Math (tpr 4.83)
+dflash2-bf16,code_t0_bench_rtx_c1,1,0.0,,526.4,508.2,526.4,,0.035,23.27,8,65536,4096,carbon-v6-rtx BF16 peak c=1 Code T=0 (tpr 3.94)
+dflash2-bf16,code_t1_bench_rtx_c1,1,1.0,,521.9,503.8,521.9,,0.036,23.27,8,65536,4096,carbon-v6-rtx BF16 peak c=1 Code T=1.0 (tpr 4.00)
+dflash2-bf16,prose_t0_bench_rtx_c1,1,0.0,,262.5,258.1,262.5,,0.035,23.27,8,65536,4096,carbon-v6-rtx BF16 peak c=1 Prose T=0 (tpr 1.93)
+dflash2-bf16,prose_t1_bench_rtx_c1,1,1.0,,265.3,260.8,265.3,,0.036,23.27,8,65536,4096,carbon-v6-rtx BF16 peak c=1 Prose T=1.0 (tpr 2.03)
+dflash2-bf16,prefill_32k,1,0.0,32772,,,,17798,1.852,23.27,8,65536,4096,carbon-v6-rtx WY GDN BF16 cold prefill (+34.0% vs v4)
+mtp,math_t0,1,0.0,,341.0,337.4,341.0,,0.034,22.88,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8 (6.36 GiB pool)
+mtp,code_t0,1,0.0,,335.7,329.0,335.7,,0.033,22.88,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8
+mtp,code_t1,1,1.0,,309.1,303.4,309.1,,0.033,22.88,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8
+mtp,prose_t0,1,0.0,,268.0,263.7,268.0,,0.033,22.88,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8
+mtp,code_t0,8,0.0,,,1033.6,143.3,,0.147,22.88,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8
+mtp,code_t1,8,1.0,,,993.7,132.1,,0.148,22.88,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8
+mtp,prose_t0,8,0.0,,,837.2,115.5,,0.145,22.88,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8
+mtp,prefill_32k,1,0.0,32772,,,,18696,1.763,22.88,8,262144,4096,carbon-v6-rtx WY GDN + KV8=1 cold prefill (+32.9% vs v4)
+mtp-128k,math_t0,1,0.0,,354.4,350.5,354.4,,0.034,22.85,12,131072,4096,carbon-v6-rtx KV8=1 128K PAR=12 (6.40 GiB pool)
+mtp-128k,code_t0,12,0.0,,,1343.3,121.5,,0.214,22.85,12,131072,4096,carbon-v6-rtx KV8=1 128K PAR=12 peak aggregate (+11.5% vs v5)
+mtp-128k,code_t1,12,1.0,,,1253.4,114.1,,0.216,22.85,12,131072,4096,carbon-v6-rtx KV8=1 128K PAR=12
+mtp-128k,prose_t0,12,0.0,,,1124.2,102.2,,0.212,22.85,12,131072,4096,carbon-v6-rtx KV8=1 128K PAR=12
+mtp-128k,prose_t1,12,1.0,,,1063.2,96.9,,0.215,22.85,12,131072,4096,carbon-v6-rtx KV8=1 128K PAR=12
+mtp-128k,prefill_32k,1,0.0,32772,,,,18665,1.766,22.85,12,131072,4096,carbon-v6-rtx WY GDN + KV8=1 cold prefill
+plain,code_t0,1,0.0,,180.6,179.0,180.6,,0.029,21.97,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8 DECODE_GRAPH=1 (7.56 GiB pool)
+plain,prose_t0,1,0.0,,179.5,178.0,179.5,,0.029,21.97,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8 DECODE_GRAPH=1
+plain,code_t0,4,0.0,,,576.1,146.9,,0.073,21.97,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8
+plain,code_t0,8,0.0,,,941.7,121.1,,0.127,21.97,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8
+plain,prose_t0,8,0.0,,,933.5,120.1,,0.125,21.97,8,262144,4096,carbon-v6-rtx KV8=1 256K PAR=8
+plain,prefill_32k,1,0.0,32772,,,,19065,1.730,21.97,8,262144,4096,carbon-v6-rtx WY GDN + KV8=1 cold prefill (+26.7% vs v4)
+plain-bf16,code_t0,1,0.0,,193.0,191.0,193.0,,0.031,23.49,4,65536,8192,carbon-v6-rtx BF16 DECODE_GRAPH=1 (+105.8% vs baseline)
+plain-bf16,prose_t0,1,0.0,,193.0,191.1,193.0,,0.031,23.49,4,65536,8192,carbon-v6-rtx BF16 DECODE_GRAPH=1
+plain-bf16,prefill_32k,1,0.0,32772,,,,20408,1.617,23.49,4,65536,8192,carbon-v6-rtx WY GDN BF16 KV_PAGES_ALL=1 (>20K tok/s)
