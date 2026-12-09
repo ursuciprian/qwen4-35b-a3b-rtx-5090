@@ -1,0 +1,307 @@
+From ca228f6dfea42382dcc3802f6076608b1c8cee45 Mon Sep 17 00:00:00 2001
+From: Ciprian Ursu <ciprian@local>
+Date: Wed, 9 Dec 2026 23:30:20 +0200
+Subject: [PATCH] carbon-v5-rtx: sm_120a (170-SM) GDN prefill, single-GPU plain
+ graph, and high-SM auto-tuning
+
+---
+ zig/kernels/cuda/flashnext_batch.cu           | 66 +++++++++++++++++++
+ zig/src/cuda/qmmf.zig                         |  7 +-
+ zig/src/families/flashnext/cuda_batch.zig     | 19 ++++--
+ .../families/flashnext/cuda_batch_kernels.zig |  8 ++-
+ zig/src/families/flashnext/cuda_gdn_fused.zig | 10 +++
+ zig/src/families/flashnext/cuda_hc_q8.zig     | 15 ++++-
+ zig/src/families/flashnext/cuda_prompt.zig    |  4 +-
+ .../families/flashnext/cuda_round_graph.zig   |  9 ++-
+ 8 files changed, 123 insertions(+), 15 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index 9ea30cc..1ca9aea 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -384,6 +384,72 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_h8(
+     gdn_norm<8, TF_FLASHNEXT_NV / 2>(ys_in, P, norm_w, eps, out, xs);
+ }
+ 
++template <int NK, int NV>
++static __device__ __forceinline__ void gdn_norm_q8(
++        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
++        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
++        uint8_t* __restrict__ aq, uint8_t* __restrict__ as, int rows) {
++    using namespace fn_gdn;
++    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
++    const int r = blockIdx.x, hv = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
++    if (r >= rows) {
++        aq[(size_t)r * NV * DV + hv * DV + t] = 0u;
++        if (lane == 0) as[(size_t)r * (NV * DV / 32) + hv * (DV / 32) + warp] = 127u;
++        return;
++    }
++    __shared__ float ys[DV];
++    __shared__ float rinv;
++    ys[t] = ys_in[((size_t)r * NV + hv) * DV + t];
++    __syncthreads();
++    if (warp == 0) {
++        float ss = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float y = ys[lane * 4 + i];
++            ss = ss + y * y;
++        }
++        ss = warp_sum(ss);
++        if (lane == 0) rinv = 1.0f / sqrtf(ss / (float)DV + eps);
++    }
++    __syncthreads();
++    const float yn = bf(bf(ys[t] * rinv) * __bfloat162float(norm_w[t]));
++    const float z = __bfloat162float(P[(size_t)r * PW + C + hv * DV + t]);
++    const float o = bf(yn * sigmoidf_(z));
++    out[(size_t)r * NV * DV + hv * DV + t] = __float2bfloat16_rn(o);
++    const float gs = warp_sum(o);
++    if (lane == 0) xs[(size_t)r * (NV * DV / 32) + hv * (DV / 32) + warp] = gs;
++    float amax = fabsf(o);
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++    uint8_t sb = 127u;
++    if (amax > 0.0f) {
++        int exp;
++        (void)frexpf(amax, &exp);
++        int sh = exp - 9;
++        if (ldexpf(amax, -sh) > 448.0f) sh += 1;
++        int b = sh + 127;
++        sb = static_cast<uint8_t>(b < 0 ? 0 : (b > 254 ? 254 : b));
++    }
++    const float inv_s = __uint_as_float(static_cast<uint32_t>(254 - sb) << 23);
++    const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(o * inv_s, __NV_SATFINITE, __NV_E4M3);
++    aq[(size_t)r * NV * DV + hv * DV + t] = static_cast<uint8_t>(q);
++    if (lane == 0) as[(size_t)r * (NV * DV / 32) + hv * (DV / 32) + warp] = sb;
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_q8(
++        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
++        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
++        uint8_t* __restrict__ aq, uint8_t* __restrict__ as, int rows) {
++    gdn_norm_q8<16, TF_FLASHNEXT_NV>(ys_in, P, norm_w, eps, out, xs, aq, as, rows);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_h8_q8(
++        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
++        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
++        uint8_t* __restrict__ aq, uint8_t* __restrict__ as, int rows) {
++    gdn_norm_q8<8, TF_FLASHNEXT_NV / 2>(ys_in, P, norm_w, eps, out, xs, aq, as, rows);
++}
++
+ // ---- sparse attention (QSA): each row's blocks ----------------------------------------------------------------------
+ 
+ // attention._select's order-preserving key of a block score: negative floats flipped, positive ones topped.
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index c221a50..504251d 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -122,8 +122,9 @@ pub fn halfShared(mode: Mode) u32 {
+ /// MXFP8/BF16 decode calls take half tiles below this many 64-column blocks (TF_QMMF_HALF_BELOW; 0 never): same sums.
+ pub const half_below_default: usize = 96;
+ 
+-fn halfBelow() !usize {
+-    return @import("sys").environment.read(usize, "TF_QMMF_HALF_BELOW", half_below_default);
++fn halfBelowForSms(sms: usize) !usize {
++    const def: usize = if (sms >= 80) 3 * sms else half_below_default;
++    return @import("sys").environment.read(usize, "TF_QMMF_HALF_BELOW", def);
+ }
+ 
+ pub fn halfModeIndex(mode: Mode) ?usize {
+@@ -233,7 +234,7 @@ pub const Lane = struct {
+             l.many[i] = try mod.function(name);
+             try l.many[i].allowDynamicShared(sharedBytes(.fp4, row_tiles[i / 2]));
+         }
+-        l.half_below = try halfBelow();
++        l.half_below = try halfBelowForSms(l.prompt_sms);
+         try @import("qmmf_half.zig").apply(&l, d);
+         return l;
+     }
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 9f71921..19d4f90 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -264,10 +264,13 @@ pub fn Pass(comptime Tri: type) type {
+                 try self.copy(keep.hist, self.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
+             }
+             // every row's conv, norms and gates, the recurrence, then the gated norm: the one-block chain's bits
+-            const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
++            // On high-SM GPUs (>= 80 SMs, e.g. RTX 5090), 32-CTA fn_gdn_fused leaves ~81% of SMs idle on prefill;
++            // prefer 256-CTA fn_gdn_rows + fn_gdn_norm_q8 unless prompt-cache marks require in-pass cuts.
++            const wide_gdn = self.k.sm_count >= 80 and !self.k.forms.gdn_chain_tpr and self.lanes.len == 0 and n >= 64 and !marks.inPass(self) and keep.log == 0;
++            const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused and !wide_gdn;
+             const cuts = try marks.cuts(self, li, fused);
+             if (fused and keep.log != 0) return error.UnexpectedTensor;
+-            const gdn_q8_mp: ?usize = if (fused and n >= 128 and (self.zero_slices or (lw.dense_cut != null and lw.out.native != null and lw.out.native.?.n == dims))) blk: {
++            const gdn_q8_mp: ?usize = if ((fused or wide_gdn) and n >= 128 and (self.zero_slices or (lw.dense_cut != null and lw.out.native != null and lw.out.native.?.n == dims))) blk: {
+                 _ = self.k.mxfp8_tc orelse break :blk null;
+                 const w = lw.out.native orelse break :blk null;
+                 break :blk @import("cuda_mxfp8_tc.zig").Tc.mPadFor(n, h.valueDim(), w);
+@@ -310,7 +313,12 @@ pub fn Pass(comptime Tri: type) type {
+                     row0 += l.rows;
+                 }
+             }
+-            if (!fused) try gdn_fused.norm(g.norm, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
++            if (!fused) {
++                if (gdn_q8_mp) |mp| {
++                    const tc = &self.k.mxfp8_tc.?;
++                    try gdn_fused.normQ8(g.norm_q8, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, tc.aq.ptr, tc.as.ptr, n, mp, h);
++                } else try gdn_fused.norm(g.norm, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
++            }
+             if (self.lanes.len == 0) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
+             self.out_slices = try split_lane.outPreQuant(self, s.gout, s.gxs, lw, gdn_q8_mp != null);
+         }
+@@ -338,7 +346,10 @@ pub fn Pass(comptime Tri: type) type {
+             a.add(gv);
+             a.add(ggb);
+             a.add(state);
+-            const form = gdn.chainForm(rows, state_out, self.k.forms.gdn_chain_tpr);
++            const form: gdn.ChainForm = if (self.k.sm_count >= 80 and !self.k.forms.gdn_chain_tpr)
++                (if (state_out != 0) .chain_to else .chain)
++            else
++                gdn.chainForm(rows, state_out, self.k.forms.gdn_chain_tpr);
+             if (form == .chain_tpr) {
+                 // two threads a state row (fn_gdn_chain_tpr), fn_gdn_rows' bits; in place without a rollback copy
+                 a.add(if (state_out != 0) state_out else state);
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 5258f14..eac17b3 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -19,11 +19,13 @@ pub const Gdn = struct {
+     fused: cuda.Function,
+     fused_q8: cuda.Function,
+     norm: cuda.Function,
++    norm_q8: cuda.Function,
+ 
+     /// The entry point of `field` for the full heads (suffix "") or a twin set (suffix "_h8").
+     pub fn symbol(comptime field: []const u8, comptime suffix: [:0]const u8) [:0]const u8 {
+-        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .fused_q8 = "fn_gdn_fused", .norm = "fn_gdn_norm" };
++        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .fused_q8 = "fn_gdn_fused", .norm = "fn_gdn_norm", .norm_q8 = "fn_gdn_norm" };
+         if (comptime std.mem.eql(u8, field, "fused_q8")) return "fn_gdn_fused" ++ suffix ++ "_q8";
++        if (comptime std.mem.eql(u8, field, "norm_q8")) return "fn_gdn_norm" ++ suffix ++ "_q8";
+         return @field(names, field) ++ suffix;
+     }
+ 
+@@ -70,6 +72,7 @@ fn currentSmCount(d: *const cuda.Driver) !c_int {
+ 
+ pub const Kernels = struct {
+     forms: Forms = .{},
++    sm_count: c_int = 0,
+     qmm: cuda.Module,
+     experts: cuda.Module,
+     rows: cuda.Module,
+@@ -149,6 +152,7 @@ pub const Kernels = struct {
+         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
+         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
+         const sms = try currentSmCount(d);
++        k.sm_count = sms;
+         k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
+         errdefer k.nvfp4.unload();
+         k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
+@@ -246,7 +250,7 @@ pub const Kernels = struct {
+ };
+ 
+ test "a split layer's DeltaNet launches, the rollback replay's front and chain too, take the _h8 twins; a whole one today's" {
+-    const want = [_][:0]const u8{ "fn_gdn_front_h8", "fn_gdn_rows_h8", "fn_gdn_rows_to_h8", "fn_gdn_chain_tpr_h8", "fn_gdn_fused_h8", "fn_gdn_norm_h8" };
++    const want = [_][:0]const u8{ "fn_gdn_front_h8", "fn_gdn_rows_h8", "fn_gdn_rows_to_h8", "fn_gdn_chain_tpr_h8", "fn_gdn_fused_h8", "fn_gdn_fused_h8_q8", "fn_gdn_norm_h8", "fn_gdn_norm_h8_q8" };
+     const names = @typeInfo(Gdn).@"struct".field_names;
+     inline for (names, want) |field, name| {
+         try std.testing.expectEqualStrings(name, Gdn.symbol(field, "_h8"));
+diff --git a/zig/src/families/flashnext/cuda_gdn_fused.zig b/zig/src/families/flashnext/cuda_gdn_fused.zig
+index a5d847b..0cf6606 100644
+--- a/zig/src/families/flashnext/cuda_gdn_fused.zig
++++ b/zig/src/families/flashnext/cuda_gdn_fused.zig
+@@ -61,3 +61,13 @@ pub fn norm(f: cuda.Function, stream: cuda.Stream, ys: u64, proj: u64, norm_w: u
+     for ([_]u64{ out, xs }) |v| b.add(v);
+     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = heads.nv }, .block = .{ .x = gdn.dv } }, stream, &b);
+ }
++
++/// fn_gdn_norm_q8 over `rows` readouts ys (padded to m_pad): gated norm + MXFP8 (aq, as) for out_proj.
++pub fn normQ8(f: cuda.Function, stream: cuda.Stream, ys: u64, proj: u64, norm_w: u64, out: u64, xs: u64, aq: u64, as: u64, rows: usize, m_pad: usize, heads: Heads) !void {
++    var b: cuda.Args = .{};
++    for ([_]u64{ ys, proj, norm_w }) |v| b.add(v);
++    b.add(eps);
++    for ([_]u64{ out, xs, aq, as }) |v| b.add(v);
++    b.add(@as(c_int, @intCast(rows)));
++    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(m_pad), .y = heads.nv }, .block = .{ .x = gdn.dv } }, stream, &b);
++}
+diff --git a/zig/src/families/flashnext/cuda_hc_q8.zig b/zig/src/families/flashnext/cuda_hc_q8.zig
+index 3773fc9..1725f38 100644
+--- a/zig/src/families/flashnext/cuda_hc_q8.zig
++++ b/zig/src/families/flashnext/cuda_hc_q8.zig
+@@ -3,8 +3,15 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const wt = @import("cuda_prompt_wt.zig");
+ 
++pub fn onForSms(sms: c_int) bool {
++    // Low-CTA (33/64 CTA) HC Q8 kernel was tuned for 48-SM GB10; on high-SM GPUs (>= 80 SMs, e.g. RTX 5090),
++    // qmmf's 4-stage cp.async + Cluster DSMEM path is +19-25% faster unless explicitly overridden.
++    const default_on = sms < 80;
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_Q8_FUSE", default_on) catch default_on;
++}
++
+ pub fn on() bool {
+-    return @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_Q8_FUSE", true) catch true;
++    return onForSms(0);
+ }
+ 
+ pub const HcQ8 = struct {
+@@ -16,7 +23,11 @@ pub const HcQ8 = struct {
+     pdl: bool,
+ 
+     pub fn load(d: *const cuda.Driver) !?HcQ8 {
+-        if (!on()) return null;
++        var device: cuda.abi.Device = 0;
++        try d.check(d.api.cuCtxGetDevice(&device), "cuCtxGetDevice");
++        var sms: c_int = 0;
++        try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, device), "cuDeviceGetAttribute");
++        if (!onForSms(sms)) return null;
+         if (cuda.kernels.flashnext_hc_q8_decode.len == 0) return null;
+         var mod = try cuda.Module.load(d, cuda.kernels.flashnext_hc_q8_decode);
+         errdefer mod.unload();
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 811c0d8..77bd145 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -486,9 +486,9 @@ pub const Engine = struct {
+         const has_media = for (seqs) |q| {
+             if (q.media != null) break true;
+         } else false;
+-        if (e.collective != null and round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
++        if (round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
+             const key = try round_graph.Key.init(seqs, s.ids, scores, out);
+-            e.collective.?.round_graph = &e.round_graph;
++            if (e.collective) |c| c.round_graph = &e.round_graph;
+             try e.round_graph.run(key, &p, ids);
+         } else try p.chunk(ids, 0, null);
+         try e.complete();
+diff --git a/zig/src/families/flashnext/cuda_round_graph.zig b/zig/src/families/flashnext/cuda_round_graph.zig
+index 059c603..576464b 100644
+--- a/zig/src/families/flashnext/cuda_round_graph.zig
++++ b/zig/src/families/flashnext/cuda_round_graph.zig
+@@ -10,6 +10,7 @@ pub fn enabled() bool {
+ pub const Key = struct {
+     count: usize,
+     owners: [32]u64 = @splat(0),
++    pages: [32]u32 = @splat(0),
+     chunks: [32]u32 = @splat(0),
+     score_tiles: [32]u32 = @splat(0),
+     scratch: u64,
+@@ -20,8 +21,12 @@ pub const Key = struct {
+         if (seqs.len == 0 or seqs.len > 32) return error.UnexpectedTensor;
+         var key: Key = .{ .count = seqs.len, .scratch = scratch, .scores = scores, .output = output };
+         for (seqs, 0..) |q, i| {
+-            if (q.rank_id == 0) return error.UnsupportedRankOperation;
+-            key.owners[i] = q.rank_id;
++            const owner: u64 = if (q.rank_id != 0) q.rank_id else if (@hasField(@TypeOf(q.*), "gen")) q.gen else 0;
++            if (owner == 0) return error.UnsupportedRankOperation;
++            key.owners[i] = owner;
++            if (@hasField(@TypeOf(q.*), "paged")) {
++                key.pages[i] = if (q.paged) |pg| @intCast(pg.ids.len) else 0;
++            }
+             const end = q.fed + 1;
+             key.chunks[i] = @intCast((@min(end, 2051) + 511) / 512);
+             key.score_tiles[i] = if (end / 4 > 512) @intCast(((end + 3) / 4 + 63) / 64) else 0;
+-- 
+2.43.0
+

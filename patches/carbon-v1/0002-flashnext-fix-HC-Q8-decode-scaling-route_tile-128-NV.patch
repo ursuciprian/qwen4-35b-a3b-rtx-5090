@@ -1,0 +1,512 @@
+From 002d0c3307f7a3e7b68b5c0bd0daac4bb61e2585 Mon Sep 17 00:00:00 2001
+From: TensorFold Carbon <carbon@local>
+Date: Mon, 7 Dec 2026 12:55:52 +0200
+Subject: [PATCH 2/3] flashnext: fix HC Q8 decode scaling, route_tile=128 NVFP4
+ TC MoE, fused hcup_mix, vectorized mxfp8 quant, shared_split nativeMatmul
+
+---
+ zig/kernels/cuda/flashnext_hc_q8_decode.cu    |  12 +-
+ zig/kernels/cuda/flashnext_mxfp8_tc.cu        | 200 ++++++++++++++++--
+ zig/src/families/flashnext/cuda_batch_hc.zig  |   1 +
+ zig/src/families/flashnext/cuda_glue.zig      |   2 +-
+ .../families/flashnext/cuda_moe_native.zig    |   6 +-
+ zig/src/families/flashnext/cuda_mxfp8_tc.zig  |  60 +++++-
+ zig/src/families/flashnext/cuda_nvfp4_tc.zig  |   8 +
+ .../families/flashnext/cuda_shared_split.zig  |   6 +-
+ zig/src/platform/environment.zig              |   2 +-
+ 9 files changed, 259 insertions(+), 38 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_hc_q8_decode.cu b/zig/kernels/cuda/flashnext_hc_q8_decode.cu
+index e552f73e9..e9124b8d6 100644
+--- a/zig/kernels/cuda/flashnext_hc_q8_decode.cu
++++ b/zig/kernels/cuda/flashnext_hc_q8_decode.cu
+@@ -93,11 +93,11 @@ fn_hc_down_act_q8_m1(const __nv_bfloat16* __restrict__ NORM,
+         float sum = 0.0f;
+         #pragma unroll
+         for (int w = 0; w < 8; ++w) sum += smem[w][lane];
+-        sum *= scale;
++        const float v = bf_f(__fdiv_rn(bf_f(sum * scale), static_cast<float>(STREAMS)));
+         if (col < LOW) {
+-            ACT[col] = __float2bfloat16_rn(bsilu(bf_f(sum)));
++            ACT[col] = __float2bfloat16_rn(bsilu(v));
+         } else if (HAS_INJ && col < LOW + STREAMS) {
+-            INJ[col - LOW] = __float2bfloat16_rn(bsig(bf_f(sum)));
++            INJ[col - LOW] = __float2bfloat16_rn(__fmul_rn(2.0f, bsig(v)));
+         }
+     }
+     pdl_launch();
+@@ -271,11 +271,11 @@ fn_hc_down_act_q8_tc(const __nv_bfloat16* __restrict__ NORM,
+             float sum = 0.0f;
+             #pragma unroll
+             for (int w = 0; w < 8; ++w) sum += smem[w][r][c];
+-            sum *= scale;
++            const float v = bf_f(__fdiv_rn(bf_f(sum * scale), static_cast<float>(STREAMS)));
+             if (col < LOW) {
+-                ACT[(size_t)rr * LOW + col] = __float2bfloat16_rn(bsilu(bf_f(sum)));
++                ACT[(size_t)rr * LOW + col] = __float2bfloat16_rn(bsilu(v));
+             } else if (HAS_INJ && col < LOW + STREAMS) {
+-                INJ[(size_t)rr * STREAMS + (col - LOW)] = __float2bfloat16_rn(bsig(bf_f(sum)));
++                INJ[(size_t)rr * STREAMS + (col - LOW)] = __float2bfloat16_rn(__fmul_rn(2.0f, bsig(v)));
+             }
+         }
+     }
+diff --git a/zig/kernels/cuda/flashnext_mxfp8_tc.cu b/zig/kernels/cuda/flashnext_mxfp8_tc.cu
+index ce370994f..820cea6f4 100644
+--- a/zig/kernels/cuda/flashnext_mxfp8_tc.cu
++++ b/zig/kernels/cuda/flashnext_mxfp8_tc.cu
+@@ -5,6 +5,7 @@
+ #include <stdint.h>
+ 
+ #include "common/cp_async.cuh"
++#include "common/glue_math.cuh"
+ 
+ namespace tf_mxfp8_tc {
+ 
+@@ -63,6 +64,7 @@ __device__ __forceinline__ void gemm_mxfp8_body(
+     const int gq = lane >> 2, t = lane & 3;
+     const int KG = K >> 6;
+     const int NG = K >> 5;
++    const int ntiles_total = (N + 63) >> 6;
+ 
+     const int tiles_m = (M + BM - 1) / BM;
+     const int tiles_n = (N + BN - 1) / BN;
+@@ -93,11 +95,15 @@ __device__ __forceinline__ void gemm_mxfp8_body(
+         }
+         for (int idx = tid; idx < NTILE * 256; idx += NT) {
+             int nt = idx >> 8, off = idx & 255;
+-            tf_common::cp16(ws_q + nt * 4096 + off * 16, PW + ((size_t)(tile_n0 + nt) * KG + g) * 4096 + off * 16);
++            const bool ok = (tile_n0 + nt) < ntiles_total;
++            const size_t t_idx = ok ? (size_t)(tile_n0 + nt) : 0;
++            tf_common::cp16z(ws_q + nt * 4096 + off * 16, PW + (t_idx * KG + g) * 4096 + off * 16, ok);
+         }
+         if (tid < NTILE * 8) {
+             int nt = tid >> 3, off = tid & 7;
+-            tf_common::cp16(ws_s + nt * 128 + off * 16, BS + ((size_t)(tile_n0 + nt) * KG + g) * 128 + off * 16);
++            const bool ok = (tile_n0 + nt) < ntiles_total;
++            const size_t t_idx = ok ? (size_t)(tile_n0 + nt) : 0;
++            tf_common::cp16z(ws_s + nt * 128 + off * 16, BS + (t_idx * KG + g) * 128 + off * 16, ok);
+         }
+     };
+ 
+@@ -200,27 +206,31 @@ __device__ __forceinline__ void gemm_mxfp8_body(
+ 
+ }  // namespace tf_mxfp8_tc
+ 
+-extern "C" __global__ void __launch_bounds__(128)
++extern "C" __global__ void __launch_bounds__(256)
+ tf_mxfp8_quant_fast(const __nv_bfloat16* __restrict__ X, uint8_t* __restrict__ Q, uint8_t* __restrict__ S, int M, int M_pad, int K) {
+-    const int r = blockIdx.x * 4 + (threadIdx.x >> 5);
+-    const int g = blockIdx.y;
+-    const int lane = threadIdx.x & 31;
++    const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
+     if (r >= M_pad) return;
++    const int lane = threadIdx.x & 31;
++    const int col0 = blockIdx.y * 64;
+     const int ng = K >> 5;
++    const int g = blockIdx.y * 2 + (lane >> 4);
++    const size_t q_off = (size_t)r * K + col0 + lane * 2;
+     if (r >= M) {
+-        Q[(size_t)r * K + g * 32 + lane] = 0u;
+-        if (lane == 0) S[(size_t)r * ng + g] = 127u;
++        *reinterpret_cast<uint16_t*>(Q + q_off) = 0u;
++        if ((lane & 15) == 0) S[(size_t)r * ng + g] = 127u;
+         return;
+     }
+-    const float v = __bfloat162float(X[(size_t)r * K + g * 32 + lane]);
+-    float amax = fabsf(v);
++    const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(X + q_off);
++    const float v0 = __bfloat162float(b2.x);
++    const float v1 = __bfloat162float(b2.y);
++    float amax = fmaxf(fabsf(v0), fabsf(v1));
+     #pragma unroll
+-    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++    for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+     const uint8_t sb = tf_mxfp8_tc::ue8m0_from_amax(amax);
+     const float inv_s = __uint_as_float((uint32_t)(254 - sb) << 23);
+-    const __nv_fp8_e4m3 q = __nv_fp8_e4m3(v * inv_s);
+-    Q[(size_t)r * K + g * 32 + lane] = *reinterpret_cast<const uint8_t*>(&q);
+-    if (lane == 0) S[(size_t)r * ng + g] = sb;
++    const __nv_fp8x2_e4m3 q2(make_float2(v0 * inv_s, v1 * inv_s));
++    *reinterpret_cast<uint16_t*>(Q + q_off) = *reinterpret_cast<const uint16_t*>(&q2);
++    if ((lane & 15) == 0) S[(size_t)r * ng + g] = sb;
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256, 1)
+@@ -250,3 +260,165 @@ tf_gemm_mxfp8_tc_64x64_f32(const uint8_t* __restrict__ AQ, const uint8_t* __rest
+                            void* __restrict__ OUT, float out_scale, int M, int N, int K) {
+     tf_mxfp8_tc::gemm_mxfp8_body<64, 64, 2, 2, 4, 1, true>(AQ, AS, PW, BS, OUT, out_scale, M, N, K);
+ }
++
++// Fused HC up-projection + 4-stream sigmoid mix: eliminates s.hc_up [M, 4*D] write/read and fn_hc_dense_mix8.
++// Bit-identical to tf_gemm_mxfp8_tc_*_bf16 + fn_hc_dense_mix8 for both MIXED and XSM.
++extern "C" __global__ void __launch_bounds__(256, 1)
++tf_gemm_mxfp8_tc_hcup_mix(
++    const uint8_t* __restrict__ AQ, const uint8_t* __restrict__ AS,
++    const uint8_t* __restrict__ PW, const uint8_t* __restrict__ BS,
++    const __nv_bfloat16* __restrict__ NORMED,
++    __nv_bfloat16* __restrict__ MIXED, float* __restrict__ XSM,
++    float out_scale, int M, int D, int K) {
++    constexpr int BM = 64;
++    constexpr int BD = 64;
++    constexpr int NT = 256;
++    constexpr int A_ROW_B = 64 + 16;
++    constexpr int A_STAGE = BM * A_ROW_B;
++    constexpr int AS_STAGE = BM * 4;
++    constexpr int W_STAGE = 4 * 4096;
++    constexpr int BS_STAGE = 4 * 128;
++    constexpr int STAGE_B = (A_STAGE + AS_STAGE + W_STAGE + BS_STAGE + 127) & ~127;
++
++    extern __shared__ __align__(128) uint8_t smem[];
++    const int tid = threadIdx.x;
++    const int wp = tid >> 5, lane = tid & 31;
++    const int wm = wp >> 1, wn = wp & 1;
++    const int gq = lane >> 2, t = lane & 3;
++    const int KG = K >> 6;
++    const int NG = K >> 5;
++    const int tiles_m = (M + BM - 1) / BM;
++    const int tiles_d = D / BD;
++
++    const int sw = 8;
++    const int bid = blockIdx.x;
++    const int grp_tiles = sw * tiles_m;
++    const int grp = bid / grp_tiles;
++    const int rem = bid - grp * grp_tiles;
++    const int d_width = min(sw, tiles_d - grp * sw);
++    const int bm_idx = rem / d_width;
++    const int tile_d = grp * sw + (rem - bm_idx * d_width);
++    const int m0 = bm_idx * BM;
++    const int d0 = tile_d * BD;
++
++    auto stage_load = [&](int g, int slot) {
++        uint8_t* base = smem + slot * STAGE_B;
++        uint8_t* as_q = base;
++        uint8_t* as_s = as_q + A_STAGE;
++        uint8_t* ws_q = as_s + AS_STAGE;
++        uint8_t* ws_s = ws_q + W_STAGE;
++        {
++            int rr = tid >> 2, v = tid & 3;
++            tf_common::cp16(as_q + rr * A_ROW_B + v * 16, AQ + (size_t)(m0 + rr) * K + g * 64 + v * 16);
++        }
++        if (tid < BM) {
++            *reinterpret_cast<uint16_t*>(as_s + tid * 4) = *reinterpret_cast<const uint16_t*>(AS + (size_t)(m0 + tid) * NG + g * 2);
++        }
++        for (int idx = tid; idx < 4 * 256; idx += NT) {
++            int s = idx >> 8, off = idx & 255;
++            size_t tile_n = (size_t)(tile_d + s * tiles_d);
++            tf_common::cp16(ws_q + s * 4096 + off * 16, PW + (tile_n * KG + g) * 4096 + off * 16);
++        }
++        if (tid < 32) {
++            int s = tid >> 3, off = tid & 7;
++            size_t tile_n = (size_t)(tile_d + s * tiles_d);
++            tf_common::cp16(ws_s + s * 128 + off * 16, BS + (tile_n * KG + g) * 128 + off * 16);
++        }
++    };
++
++    float acc[4][4][4];
++    #pragma unroll
++    for (int s = 0; s < 4; ++s)
++        #pragma unroll
++        for (int j = 0; j < 4; ++j)
++            acc[s][j][0] = acc[s][j][1] = acc[s][j][2] = acc[s][j][3] = 0.0f;
++
++    if (KG > 0) stage_load(0, 0);
++    tf_common::cp_commit();
++
++    const int lane_lo = (gq << 2) | ((t & 1) << 1);
++    const int lane_hi = lane_lo | 1;
++    const uint32_t perm_sel = (t < 2) ? 0x5410u : 0x7632u;
++
++    for (int g = 0; g < KG; ++g) {
++        tf_common::cp_wait<0>();
++        __syncthreads();
++        if (g + 1 < KG) stage_load(g + 1, (g + 1) & 1);
++        tf_common::cp_commit();
++
++        const uint8_t* base = smem + (g & 1) * STAGE_B;
++        const uint8_t* as_q = base;
++        const uint8_t* as_s = as_q + A_STAGE;
++        const uint8_t* ws_q = as_s + AS_STAGE;
++        const uint8_t* ws_s = ws_q + W_STAGE;
++
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            int r_lo = wm * 16 + gq;
++            int r_hi = r_lo + 8;
++            int k_off = h * 32 + t * 4;
++            uint32_t a0 = *reinterpret_cast<const uint32_t*>(as_q + r_lo * A_ROW_B + k_off);
++            uint32_t a1 = *reinterpret_cast<const uint32_t*>(as_q + r_hi * A_ROW_B + k_off);
++            uint32_t a2 = *reinterpret_cast<const uint32_t*>(as_q + r_lo * A_ROW_B + k_off + 16);
++            uint32_t a3 = *reinterpret_cast<const uint32_t*>(as_q + r_hi * A_ROW_B + k_off + 16);
++            uint32_t sfa = (uint32_t)as_s[r_lo * 4 + h] | ((uint32_t)as_s[r_hi * 4 + h] << 8);
++
++            #pragma unroll
++            for (int s = 0; s < 4; ++s) {
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    int jj = wn * 4 + j;
++                    const uint8_t* wtile = ws_q + s * 4096 + jj * 512;
++                    const uint2 u0 = *reinterpret_cast<const uint2*>(wtile + lane_lo * 16 + h * 8);
++                    const uint2 u1 = *reinterpret_cast<const uint2*>(wtile + lane_hi * 16 + h * 8);
++                    const uint32_t b0 = __byte_perm(u0.x, u1.x, perm_sel);
++                    const uint32_t b1 = __byte_perm(u0.y, u1.y, perm_sel);
++                    const uint32_t sfb = (uint32_t)ws_s[s * 128 + (jj * 8 + gq) * 2 + h];
++                    tf_mxfp8_tc::mma_mxfp8_m16n8k32(acc[s][j], a0, a1, a2, a3, b0, b1, sfa, sfb);
++                }
++            }
++        }
++    }
++    tf_common::cp_wait<0>();
++    __syncthreads();
++
++    float* xsm_s = reinterpret_cast<float*>(smem);
++    #pragma unroll
++    for (int rh = 0; rh < 2; ++rh) {
++        const int row16 = gq + rh * 8;
++        const int r = m0 + wm * 16 + row16;
++        if (r < M) {
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int col32 = j * 8 + 2 * t;
++                const int d = d0 + wn * 32 + col32;
++                float tot0 = 0.0f, tot1 = 0.0f;
++                #pragma unroll
++                for (int s = 0; s < 4; ++s) {
++                    const __nv_bfloat162 n2 = *reinterpret_cast<const __nv_bfloat162*>(NORMED + ((size_t)r * 4 + s) * D + d);
++                    const float u0 = tf_glue::rbf(acc[s][j][rh * 2 + 0] * out_scale);
++                    const float u1 = tf_glue::rbf(acc[s][j][rh * 2 + 1] * out_scale);
++                    const float g0 = tf_glue::rbf(tf_glue::tf_sigmoid(u0));
++                    const float g1 = tf_glue::rbf(tf_glue::tf_sigmoid(u1));
++                    tot0 = __fadd_rn(tot0, tf_glue::rbf(__fmul_rn(g0, __bfloat162float(n2.x))));
++                    tot1 = __fadd_rn(tot1, tf_glue::rbf(__fmul_rn(g1, __bfloat162float(n2.y))));
++                }
++                const float m0v = tf_glue::rbf(__fdiv_rn(tot0, 4.0f));
++                const float m1v = tf_glue::rbf(__fdiv_rn(tot1, 4.0f));
++                *reinterpret_cast<__nv_bfloat162*>(MIXED + (size_t)r * D + d) = __floats2bfloat162_rn(m0v, m1v);
++                xsm_s[(wp * 16 + row16) * 32 + col32] = m0v;
++                xsm_s[(wp * 16 + row16) * 32 + col32 + 1] = m1v;
++            }
++        }
++    }
++    __syncwarp();
++    if (lane < 16) {
++        const int r = m0 + wm * 16 + lane;
++        if (r < M) {
++            float sum = 0.0f;
++            #pragma unroll
++            for (int i = 0; i < 32; ++i) sum = __fadd_rn(sum, xsm_s[(wp * 16 + lane) * 32 + i]);
++            XSM[(size_t)r * (D >> 5) + (tile_d * 2 + wn)] = sum;
++        }
++    }
++}
+diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
+index 97adf28a3..03bdcfb0d 100644
+--- a/zig/src/families/flashnext/cuda_batch_hc.zig
++++ b/zig/src/families/flashnext/cuda_batch_hc.zig
+@@ -76,6 +76,7 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
+     try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32);
+     const inj_ptr = if (hc_w.has_inj == 1) inj else act;
+     try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
++    if (pass.k.mxfp8_tc) |*tc| if (try tc.runHcUpMix(pass.stream, act, norm, n, up, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, dims, streams)) return;
+     try pass.k.nativeMatmul(pass.stream, act, low, n, up, s.hc_up, s.native_part, .bf16);
+     try pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams);
+ }
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 33da465e1..ee3ee4984 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -89,7 +89,7 @@ const Fns = struct {
+ };
+ 
+ fn attnPipeOn() bool {
+-    return @import("sys").environment.read(bool, "TF_FLASHNEXT_ATTN_PIPE", true) catch true;
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_ATTN_PIPE", false) catch false;
+ }
+ 
+ fn qsaTcOn() bool {
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index 974bb3d42..e1d843e49 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -63,8 +63,10 @@ pub fn runPlanned(self: anytype, native: *const mixed.Owned, n: usize, pairs: us
+     switch (owned.format) {
+         .nvfp4 => {
+             const pt = nvfp4_tile.size(self.k, n);
+-            if (!planned or pt != 16) try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+-            const items = cuda.grouped.maxItems(pairs, e, pt);
++            const use_tc = if (pt != 16) (if (self.k.nvfp4_tc) |*tc| tc.takes(owned.view(), n, pairs) else false) else false;
++            const route_tile: usize = if (use_tc) 128 else pt;
++            if (!planned or route_tile != 16) try self.k.router.route(self.stream, picks, pairs, e, route_tile, plan);
++            const items = cuda.grouped.maxItems(pairs, e, route_tile);
+             try nvfp4_tile.runRows(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, n);
+             try nvfp4_tile.runRows(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip, pairs);
+         },
+diff --git a/zig/src/families/flashnext/cuda_mxfp8_tc.zig b/zig/src/families/flashnext/cuda_mxfp8_tc.zig
+index 439f872bf..a09afd739 100644
+--- a/zig/src/families/flashnext/cuda_mxfp8_tc.zig
++++ b/zig/src/families/flashnext/cuda_mxfp8_tc.zig
+@@ -4,6 +4,7 @@ const cuda = @import("cuda");
+ 
+ pub const smem_128: u32 = 3 * 19200; // 57600 B
+ pub const smem_64: u32 = 4 * 9600; // 38400 B
++pub const smem_hcup: u32 = 2 * 22272; // 44544 B
+ const max_elems: usize = 8192 * 8192; // 64 MB aq + 2 MB as (supports 8192 solo chunk, CUDA-graph-safe)
+ 
+ pub fn on() bool {
+@@ -17,6 +18,7 @@ pub const Tc = struct {
+     gemm_128_f32: cuda.Function,
+     gemm_64_bf16: cuda.Function,
+     gemm_64_f32: cuda.Function,
++    gemm_hcup_mix: cuda.Function,
+     aq: cuda.DeviceBuffer,
+     as: cuda.DeviceBuffer,
+ 
+@@ -37,6 +39,7 @@ pub const Tc = struct {
+             .gemm_128_f32 = try mod.function("tf_gemm_mxfp8_tc_128x128_f32"),
+             .gemm_64_bf16 = try mod.function("tf_gemm_mxfp8_tc_64x64_bf16"),
+             .gemm_64_f32 = try mod.function("tf_gemm_mxfp8_tc_64x64_f32"),
++            .gemm_hcup_mix = try mod.function("tf_gemm_mxfp8_tc_hcup_mix"),
+             .aq = aq,
+             .as = as,
+         };
+@@ -44,6 +47,7 @@ pub const Tc = struct {
+         try tc.gemm_128_f32.allowDynamicShared(smem_128);
+         try tc.gemm_64_bf16.allowDynamicShared(smem_64);
+         try tc.gemm_64_f32.allowDynamicShared(smem_64);
++        try tc.gemm_hcup_mix.allowDynamicShared(smem_hcup);
+         return tc;
+     }
+ 
+@@ -53,6 +57,20 @@ pub const Tc = struct {
+         tc.mod.unload();
+     }
+ 
++    fn launchQuant(tc: *const Tc, s: cuda.Stream, x: u64, m: usize, m_pad: usize, k: usize) !void {
++        var qa: cuda.Args = .{};
++        qa.add(x);
++        qa.add(tc.aq.ptr);
++        qa.add(tc.as.ptr);
++        qa.add(@as(i32, @intCast(m)));
++        qa.add(@as(i32, @intCast(m_pad)));
++        qa.add(@as(i32, @intCast(k)));
++        try cuda.launch.launch(tc.quant, .{
++            .grid = .{ .x = @intCast((m_pad + 7) / 8), .y = @intCast(k / 64), .z = 1 },
++            .block = .{ .x = 256, .y = 1, .z = 1 },
++        }, s, &qa);
++    }
++
+     /// Returns true if handled via sm_12x W8A8 MXFP8 TC GEMM; false to fall back to qmmf.
+     pub fn run(tc: *const Tc, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, out: cuda.qmmf.Out) !bool {
+         if (w.mode != .mxfp8 or m < 64 or ldx != w.k or w.k % 64 != 0 or w.npad % 64 != 0) return false;
+@@ -62,17 +80,7 @@ pub const Tc = struct {
+         const m_pad = (m + bm - 1) / bm * bm;
+         if (m_pad * w.k > max_elems) return false;
+ 
+-        var qa: cuda.Args = .{};
+-        qa.add(x);
+-        qa.add(tc.aq.ptr);
+-        qa.add(tc.as.ptr);
+-        qa.add(@as(i32, @intCast(m)));
+-        qa.add(@as(i32, @intCast(m_pad)));
+-        qa.add(@as(i32, @intCast(w.k)));
+-        try cuda.launch.launch(tc.quant, .{
+-            .grid = .{ .x = @intCast((m_pad + 3) / 4), .y = @intCast(w.k / 32), .z = 1 },
+-            .block = .{ .x = 128, .y = 1, .z = 1 },
+-        }, s, &qa);
++        try tc.launchQuant(s, x, m, m_pad, w.k);
+ 
+         const tiles_m = m_pad / bm;
+         const tiles_n = (w.n + bn - 1) / bn;
+@@ -97,4 +105,34 @@ pub const Tc = struct {
+         }, s, &ga);
+         return true;
+     }
++
++    /// Fused HC up-projection + 4-stream mix: skips s.hc_up [m, 4*dims] write/read and fn_hc_dense_mix8.
++    pub fn runHcUpMix(tc: *const Tc, s: cuda.Stream, act: u64, norm: u64, m: usize, w: cuda.qmmf.Weight, mixed: u64, xsm: u64, dims: usize, streams: usize) !bool {
++        if (w.mode != .mxfp8 or m < 64 or streams != 4 or dims % 64 != 0 or w.n != streams * dims or w.npad != w.n or w.k % 64 != 0) return false;
++        const m_pad = (m + 63) / 64 * 64;
++        if (m_pad * w.k > max_elems) return false;
++
++        try tc.launchQuant(s, act, m, m_pad, w.k);
++
++        const tiles_m = m_pad / 64;
++        const tiles_d = dims / 64;
++        var ga: cuda.Args = .{};
++        ga.add(tc.aq.ptr);
++        ga.add(tc.as.ptr);
++        ga.add(w.codes);
++        ga.add(w.scales);
++        ga.add(norm);
++        ga.add(mixed);
++        ga.add(xsm);
++        ga.add(w.scale);
++        ga.add(@as(i32, @intCast(m)));
++        ga.add(@as(i32, @intCast(dims)));
++        ga.add(@as(i32, @intCast(w.k)));
++        try cuda.launch.launch(tc.gemm_hcup_mix, .{
++            .grid = .{ .x = @intCast(tiles_m * tiles_d), .y = 1, .z = 1 },
++            .block = .{ .x = 256, .y = 1, .z = 1 },
++            .shared = smem_hcup,
++        }, s, &ga);
++        return true;
++    }
+ };
+diff --git a/zig/src/families/flashnext/cuda_nvfp4_tc.zig b/zig/src/families/flashnext/cuda_nvfp4_tc.zig
+index ef06f96da..64af57164 100644
+--- a/zig/src/families/flashnext/cuda_nvfp4_tc.zig
++++ b/zig/src/families/flashnext/cuda_nvfp4_tc.zig
+@@ -53,6 +53,14 @@ pub const Tc = struct {
+         tc.mod.unload();
+     }
+ 
++    pub fn takes(tc: *const Tc, l: cuda.experts.Layer, n_rows: usize, pairs_rows: usize) bool {
++        _ = tc;
++        if (l.relu2 or l.dims % 64 != 0 or l.width % 64 != 0) return false;
++        if (n_rows == 0 or n_rows > max_rows or n_rows * l.dims > max_elems) return false;
++        if (pairs_rows == 0 or pairs_rows > max_rows or pairs_rows * l.width > max_elems) return false;
++        return true;
++    }
++
+     /// Returns true if handled via sm_12x W4A4 NVFP4 TC Experts; false to fall back to W4A16.
+     pub fn run(tc: *const Tc, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32, quant_rows: usize) !bool {
+         const gate = epi == .up;
+diff --git a/zig/src/families/flashnext/cuda_shared_split.zig b/zig/src/families/flashnext/cuda_shared_split.zig
+index ca16ae2ac..632b0c50e 100644
+--- a/zig/src/families/flashnext/cuda_shared_split.zig
++++ b/zig/src/families/flashnext/cuda_shared_split.zig
+@@ -9,8 +9,8 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+     const dims = wt.dims;
+     const glue = self.tri.own orelse return error.NativeGlueRequired;
+     const width = if (native.split_shared) native.shared_width / 2 else native.shared_width;
+-    try self.k.native_lane.matmul(self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part);
+-    try self.k.native_lane.matmul(self.stream, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part);
++    try self.k.nativeMatmul(self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
++    try self.k.nativeMatmul(self.stream, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+     try glue.sharedSwiGLU(self.stream, s.shared_gate, s.shared_up, s.shared_act, n, width);
+     var input = s.shared_act;
+     if (native.split_shared) {
+@@ -22,7 +22,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+     }
+     // the whole expert's down goes straight into its slot (cuda_batch_side.down), as on the side stream
+     if (!native.split_shared) return @import("cuda_batch_side.zig").down(self, self.stream, input, native, n);
+-    try self.k.native_lane.matmulF32(self.stream, input, native.shared_width, n, native.shared[2].native.?, s.shared_out, s.native_part);
++    try self.k.nativeMatmul(self.stream, input, native.shared_width, n, native.shared[2].native.?, s.shared_out, s.native_part, .f32);
+     // Every routed slot and the peer's output columns stay at the zeros set before the expert launches.
+     try ops.copyCols(self.k, self.stream, s.shared_out, dims, s.y + (s.slots - 1) * dims * 4 + native.rank * dims * 2, s.slots * dims * 2, dims, n);
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 4253f3046..9fffc802b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -297,7 +297,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_HEAD2", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_MXFP8_TC", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_MOE_FP4_TC", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+-    .{ .name = "TF_FLASHNEXT_ATTN_PIPE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_ATTN_PIPE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_QSA_TC", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_HC_Q8_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_ROUTER_FAST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+-- 
+2.43.0
+

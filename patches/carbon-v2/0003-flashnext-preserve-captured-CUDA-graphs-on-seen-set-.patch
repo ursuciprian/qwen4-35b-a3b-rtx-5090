@@ -1,0 +1,44 @@
+From 0c2bea59c2870ec3b2fbf691bee308cc76a818e8 Mon Sep 17 00:00:00 2001
+From: Ciprian Ursu <ursuciprian@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:34:02 +0200
+Subject: [PATCH 3/3] flashnext: preserve captured CUDA graphs on seen-set
+ rollover and skip >8-lane heterogeneous HeadManyKey capture
+
+---
+ zig/src/families/flashnext/cuda_mtp_pieces.zig   | 6 ++++++
+ zig/src/families/flashnext/cuda_window_graph.zig | 2 +-
+ 2 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/flashnext/cuda_mtp_pieces.zig b/zig/src/families/flashnext/cuda_mtp_pieces.zig
+index 8907d812f..392d7ec61 100644
+--- a/zig/src/families/flashnext/cuda_mtp_pieces.zig
++++ b/zig/src/families/flashnext/cuda_mtp_pieces.zig
+@@ -154,6 +154,12 @@ pub fn runGroup(run: anytype, score_rows: u64) !void {
+     const e = run.o.e;
+     const s = run.p.s;
+     if (!window_graph.enabled()) return run.run();
++    // Skip CUDA graph capture on heterogeneous >8-lane accepted-token absorb passes
++    // (run.total != ds.len) so one-off nx.len combinations do not thrash head_many.
++    if (run.group.ds.len > 8 and run.total != run.group.ds.len) {
++        const first_len = run.group.nexts[0].len;
++        for (run.group.nexts[1..]) |nx| if (nx.len != first_len) return run.run();
++    }
+     const key: window_graph.HeadManyKey = .init(run.group.ds, run.group.nexts, run.group.rows, run.total, run.group.scores, s, score_rows);
+     try e.graphs.head_many.run(e.gpa, e.stream.*, key, run);
+ }
+diff --git a/zig/src/families/flashnext/cuda_window_graph.zig b/zig/src/families/flashnext/cuda_window_graph.zig
+index 066322cf8..d93bf8e20 100644
+--- a/zig/src/families/flashnext/cuda_window_graph.zig
++++ b/zig/src/families/flashnext/cuda_window_graph.zig
+@@ -262,7 +262,7 @@ pub fn Cache(comptime K: type) type {
+                 c.updates += 1;
+                 return h.exec.launchOn(stream);
+             }
+-            if (c.map.count() >= max_graphs or c.seen.count() >= 4 * max_graphs) c.clear(gpa);
++            if (c.map.count() >= max_graphs) c.clear(gpa) else if (c.seen.count() >= 4 * max_graphs) c.seen.clearRetainingCapacity();
+             if (!c.seen.contains(slot)) {
+                 try c.seen.put(gpa, slot, {});
+                 return pass.run();
+-- 
+2.43.0
+

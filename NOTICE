@@ -1,0 +1,20 @@
+Qwen4-35B-A3B NVFP4 on 1x and 2x DGX Spark
+Copyright 2026 Ciprian Ursu
+
+This repository (recipes/, docs/, docker/, patches/carbon-v1/, patches/carbon-v2/, patches/carbon-v3/, scripts/) is licensed under the Apache License, Version 2.0. See LICENSE.
+
+The container image referenced by the recipes (ghcr.io/ursuciprian/qwen4-35b-a3b-dgx-spark) is not stored in this repository. It is built from:
+
+1. TensorFold (https://github.com/ashhart/TensorFold, commit c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0), licensed under the Apache License, Version 2.0 (pre-0.6.0 parts under the MIT License; third-party notices in THIRD_PARTY_NOTICES.md and LICENSES/). Full upstream license and notice files ship inside the image under /src/TensorFold/.
+
+2. The Qwen4-35B-A3B base patch series (patches/qwen4-base/, derived from https://github.com/drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark commit 439809daba9d35e59a5f90e7071336007293f994), licensed under the Apache License, Version 2.0, plus the carbon-v1, carbon-v2, and carbon-v3 sm_121a / TP=2 kernel patches (patches/carbon-v1/, patches/carbon-v2/, patches/carbon-v3/, Apache License, Version 2.0).
+
+3. xgrammar (https://github.com/mlc-ai/xgrammar, tag v0.2.8, commit 97787376faee5ed8466cfad57c99855e4ce2f6aa) and its 3rdparty/dlpack submodule (commit bbd2f4d32427e548797929af08cfe2a9cbb3cf12), compiled into /opt/tf/lib/libtfgrammar.so, both licensed under the Apache License, Version 2.0. Their LICENSE and NOTICE files ship inside the image under /opt/tf/LICENSES/.
+
+4. NVIDIA CUDA 13.3 user-mode forward-compatibility driver libraries (/opt/cuda-compat-13.3/, version 610.43.02), extracted unchanged from nvcr.io/nvidia/pytorch:26.07-py3 (/usr/local/cuda-13.3/compat/lib.real). Those NVIDIA components are governed by the NVIDIA Software License Agreement (https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/) and the Product-Specific Terms for NVIDIA AI Products (https://www.nvidia.com/en-us/agreements/enterprise-software/product-specific-terms-for-ai-products/). The container's /workspace/license.txt is retained in the image. Pulling or running the image implies acceptance of those terms for the NVIDIA components. NVIDIA CUDA software may only be used on NVIDIA platforms. This project is not endorsed by NVIDIA.
+
+5. NVIDIA Collective Communications Library (NCCL 2.30.7, /usr/lib/aarch64-linux-gnu/libnccl.so.2.30.7), licensed under the BSD 3-Clause License (Copyright (c) NVIDIA Corporation).
+
+6. Linux RDMA userspace runtime (rdma-core: libibverbs.so.1.16.63.0, libmlx5.so.1.27.63.0, libmlx5-rdmav59.so, /etc/libibverbs.d/mlx5.driver), dual-licensed under the GNU General Public License v2.0 and the OpenIB.org BSD (2-Clause) License, together with libnl-3 / libnl-route-3 (version 3.7.0, GNU Lesser General Public License v2.1).
+
+7. Model weights are not part of this repository or the container image. The recipes download and serve RadixArk/Qwen4-35B-A3B-NVFP4 (revision 7d83fac3c8f038eebf69d6373e332853fb5001a7), licensed under the Apache License, Version 2.0. The optional RadixArk/Qwen4-35B-A3B-Dflash2 drafter publishes no license on Hugging Face and is neither included in the image nor used by the shipped recipes.

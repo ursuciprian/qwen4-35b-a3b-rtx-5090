@@ -1,0 +1,1432 @@
+From 8c6de199f6d8ebd43d83620e7b1907a4919d7a1a Mon Sep 17 00:00:00 2001
+From: Ciprian Ursu <ursuciprian@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 03:39:12 +0200
+Subject: [PATCH] carbon-v3: sm_121a prefill fusions and fast 2x DGX Spark TP=2
+ RoCEv2 path
+
+- K1: relax MXFP8 TC 128x64 N-alignment from npad%128==0 to npad%64==0
+  (1.14x-1.19x on DeltaNet GDN in projections, 0 mismatches on GB10).
+- K2b: fuse prefill MXFP8 activation quant into fn_attn_gate_q8 and
+  fn_gdn_fused[_h8]_q8 (eliminates 40 quant launches/pass).
+- TP=2 fast path (TF_FLASHNEXT_TP_FAST=1, TF_FLASHNEXT_TP_BF16=1):
+  sharded DENSE_Q8=3 MXFP8 weights (q8.stitchedCut / q8.cut), column-cut
+  out_proj/o_proj/shared_down + local MoE sumSlots cutting collectives
+  from 161 to 80 per pass and MoE traffic 9x, BF16 AllReduce for n>=32
+  (2x less RoCEv2 wire traffic), side-stream shared_expert overlap on both
+  ranks, ROUTER_FAST with (EP_FIRST, EP_COUNT), GDN_LANES32 _h8 kernels,
+  rank-1 projectHead skip, TP=2 DEVICE_DRAW + HEAD2_COMPACT + rank-1
+  roundTo(..., false), and TF_FLASHNEXT_KV_PAGES=4096 paged KV pool
+  with per-rank Heads.half seq/draft sizing.
+---
+ zig/kernels/cuda/flashnext_attn.cu            | 37 +++++++
+ zig/kernels/cuda/flashnext_batch.cu           | 24 +++++
+ zig/kernels/cuda/flashnext_gdn_fused.cuh      | 57 ++++++++++-
+ zig/kernels/cuda/flashnext_gdn_lanes.cuh      | 97 +++++++++++++------
+ zig/kernels/cuda/route_rows.cu                | 17 ++--
+ zig/src/cuda/route_rows.zig                   |  4 +-
+ zig/src/families/flashnext/cuda_batch.zig     | 31 ++++--
+ .../flashnext/cuda_batch_gdn_lanes.zig        | 17 ++--
+ .../families/flashnext/cuda_batch_head.zig    |  1 +
+ .../families/flashnext/cuda_batch_kernels.zig | 17 +++-
+ zig/src/families/flashnext/cuda_batch_moe.zig | 12 +++
+ zig/src/families/flashnext/cuda_batch_ops.zig | 11 +++
+ .../families/flashnext/cuda_batch_side.zig    | 14 +--
+ .../families/flashnext/cuda_collective.zig    | 10 ++
+ zig/src/families/flashnext/cuda_dense_q8.zig  | 24 +++++
+ .../families/flashnext/cuda_dense_split.zig   | 10 ++
+ zig/src/families/flashnext/cuda_gdn_fused.zig | 18 ++++
+ zig/src/families/flashnext/cuda_glue.zig      | 16 ++-
+ zig/src/families/flashnext/cuda_kv_lanes.zig  | 30 ++++--
+ zig/src/families/flashnext/cuda_lanes.zig     | 21 +++-
+ .../families/flashnext/cuda_lanes_load.zig    |  2 +-
+ zig/src/families/flashnext/cuda_launch.zig    |  4 +-
+ .../families/flashnext/cuda_mixed_experts.zig | 14 ++-
+ .../families/flashnext/cuda_moe_native.zig    | 16 ++-
+ zig/src/families/flashnext/cuda_mtp_draft.zig | 20 +++-
+ zig/src/families/flashnext/cuda_mxfp8_tc.zig  |  4 +-
+ zig/src/families/flashnext/cuda_pages.zig     |  7 ++
+ .../families/flashnext/cuda_prompt_load.zig   | 12 ++-
+ .../families/flashnext/cuda_rank_engine.zig   | 29 ++++--
+ zig/src/families/flashnext/cuda_snap.zig      |  2 +-
+ .../families/flashnext/cuda_split_lane.zig    | 40 +++++++-
+ zig/src/platform/environment.zig              |  2 +
+ 32 files changed, 508 insertions(+), 112 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
+index 6c4cfa456..c0793aa71 100644
+--- a/zig/kernels/cuda/flashnext_attn.cu
++++ b/zig/kernels/cuda/flashnext_attn.cu
+@@ -3,6 +3,7 @@
+ // glue.py and attention.py's arithmetic and bf16 rounding points; the attention dots on mma tiles, K ascending.
+ 
+ #include <cuda_bf16.h>
++#include <cuda_fp8.h>
+ #include <math.h>
+ #include <stdint.h>
+ 
+@@ -148,6 +149,42 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_gate(const __nv_bfloat
+     if ((d & 31) == 0) XS[static_cast<long long>(r) * (NQ * HD / 32) + h * (HD / 32) + d / 32] = sum;
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) fn_attn_gate_q8(
++        const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict__ P,
++        __nv_bfloat16* __restrict__ OUT, float* __restrict__ XS, int PW, int NQ,
++        uint8_t* __restrict__ AQ, uint8_t* __restrict__ AS, int M) {
++    const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
++    const size_t col = static_cast<size_t>(h) * HD + d;
++    const size_t width = static_cast<size_t>(NQ) * HD;
++    if (r >= M) {
++        AQ[static_cast<size_t>(r) * width + col] = 0u;
++        if ((d & 31) == 0) AS[static_cast<size_t>(r) * (width >> 5) + (col >> 5)] = 127u;
++        return;
++    }
++    const float o = bf(O[(static_cast<long long>(r) * NQ + h) * HD + d]);
++    const float g = bf(P[static_cast<long long>(r) * PW + h * 2 * HD + HD + d]);
++    const float out = rbf(__fdiv_rn(o, __fadd_rn(1.0f, tf_exp(-g))));
++    OUT[static_cast<long long>(r) * NQ * HD + h * HD + d] = __float2bfloat16_rn(out);
++    const float sum = warp_sum(out);
++    if ((d & 31) == 0) XS[static_cast<long long>(r) * (NQ * HD / 32) + h * (HD / 32) + d / 32] = sum;
++    float amax = fabsf(out);
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++    uint8_t sb = 127u;
++    if (amax > 0.0f) {
++        int exp;
++        (void)frexpf(amax, &exp);
++        int sh = exp - 9;
++        if (ldexpf(amax, -sh) > 448.0f) sh += 1;
++        int b = sh + 127;
++        sb = static_cast<uint8_t>(b < 0 ? 0 : (b > 254 ? 254 : b));
++    }
++    const float inv_s = __uint_as_float(static_cast<uint32_t>(254 - sb) << 23);
++    const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(out * inv_s, __NV_SATFINITE, __NV_E4M3);
++    AQ[static_cast<size_t>(r) * width + col] = static_cast<uint8_t>(q);
++    if ((d & 31) == 0) AS[static_cast<size_t>(r) * (width >> 5) + (col >> 5)] = sb;
++}
++
+ // attention._pool, a block a completed block of RATIO indexer keys: their mean, rounded, normed and roped at its start.
+ template <bool PAGED>
+ __device__ __forceinline__ void fn_qsa_pool_body(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index 5df3294fe..9ea30cc2b 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -1,6 +1,7 @@
+ // The small device steps of Flash Next's batched prompt pass (cuda_batch.zig), built without FMA contraction.
+ 
+ #include <cuda_bf16.h>
++#include <cuda_fp8.h>
+ #include <stdint.h>
+ #include "common/reduce.cuh"
+ #include "common/act.cuh"
+@@ -573,6 +574,29 @@ extern "C" __global__ void fn_moe_sum(const float* __restrict__ y, const float*
+     out[static_cast<long long>(r) * d + col] = acc;
+ }
+ 
++// Ordered FP32 expert sum rounded directly to BF16 for 2x-smaller TP=2 AllReduce.
++extern "C" __global__ void fn_moe_sum_bf16(const float* __restrict__ y, const float* __restrict__ wts,
++                                           __nv_bfloat16* __restrict__ out, int d, int slots) {
++    const int r = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
++    if (col >= d) return;
++    float acc = 0.0f;
++    for (int k = 0; k < slots; ++k)
++        acc = __fmaf_rn(y[(static_cast<long long>(r) * slots + k) * d + col], wts[r * slots + k], acc);
++    out[static_cast<long long>(r) * d + col] = __float2bfloat16_rn(acc);
++}
++
++// Vectorized 4-element BF16 -> FP32 unpack after BF16 AllReduce.
++extern "C" __global__ void fn_bf16_to_f32(const uint2* __restrict__ src, float4* __restrict__ dst, int n4) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n4) return;
++    const uint2 v = src[i];
++    const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&v.x);
++    const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&v.y);
++    const float2 a = __bfloat1622float2(lo);
++    const float2 b = __bfloat1622float2(hi);
++    dst[i] = make_float4(a.x, a.y, b.x, b.y);
++}
++
+ // dst [rows, width] (rows dst_pitch apart) = the columns src [rows, width] (src_pitch apart), 16-bit values.
+ extern "C" __global__ void fn_copy_cols(const uint16_t* __restrict__ src, long long src_pitch, uint16_t* __restrict__ dst,
+                                         long long dst_pitch, int width) {
+diff --git a/zig/kernels/cuda/flashnext_gdn_fused.cuh b/zig/kernels/cuda/flashnext_gdn_fused.cuh
+index 847e31fa6..140f34e9c 100644
+--- a/zig/kernels/cuda/flashnext_gdn_fused.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_fused.cuh
+@@ -77,10 +77,11 @@ __device__ __forceinline__ void front_rows(const Rows& in, const float (&w)[3][T
+ }
+ 
+ // the chain's 256 threads after a batch's steps: fn_gdn_norm's arithmetic for its n rows from row r0 (ys[j][dv])
+-template <int NK, int NV>
++template <int NK, int NV, bool EMIT_Q8 = false>
+ __device__ __forceinline__ void norm_rows(const float (*ys)[DV], const __nv_bfloat16* __restrict__ P,
+                                           const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out,
+-                                          float* __restrict__ xs, int r0, int n, int hv, float* rinv) {
++                                          float* __restrict__ xs, int r0, int n, int hv, float* rinv,
++                                          uint8_t* __restrict__ aq = nullptr, uint8_t* __restrict__ as = nullptr) {
+     constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     cbar();  // every readout of the batch is in ys
+@@ -115,17 +116,36 @@ __device__ __forceinline__ void norm_rows(const float (*ys)[DV], const __nv_bflo
+         out[(size_t)r * NV * DV + hv * DV + p] = __float2bfloat16_rn(o);
+         const float gs = warp_sum(o);
+         if (lane == 0) xs[(size_t)r * (NV * DV / 32) + hv * (DV / 32) + (p >> 5)] = gs;
++        if constexpr (EMIT_Q8) {
++            float amax = fabsf(o);
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++            uint8_t sb = 127u;
++            if (amax > 0.0f) {
++                int exp;
++                (void)frexpf(amax, &exp);
++                int sh = exp - 9;
++                if (ldexpf(amax, -sh) > 448.0f) sh += 1;
++                int b = sh + 127;
++                sb = static_cast<uint8_t>(b < 0 ? 0 : (b > 254 ? 254 : b));
++            }
++            const float inv_s = __uint_as_float(static_cast<uint32_t>(254 - sb) << 23);
++            const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(o * inv_s, __NV_SATFINITE, __NV_E4M3);
++            aq[(size_t)r * NV * DV + hv * DV + p] = static_cast<uint8_t>(q);
++            if (lane == 0) as[(size_t)r * (NV * DV / 32) + hv * (DV / 32) + (p >> 5)] = sb;
++        }
+     }
+ }
+ 
+ // CUTS: the chain also stores its state after two given rows (prompt cache marks inside the pass)
+-template <int NK, int NV, bool CUTS>
++template <int NK, int NV, bool CUTS, bool EMIT_Q8 = false>
+ __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
+                                     const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
+                                     const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
+                                     const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out,
+                                     float* __restrict__ xs, float* __restrict__ ys_out, int cut0, float* cut0_state,
+-                                    int cut1, float* cut1_state) {
++                                    int cut1, float* cut1_state, uint8_t* __restrict__ aq = nullptr,
++                                    uint8_t* __restrict__ as = nullptr, int m_pad = 0) {
+     extern __shared__ __align__(16) unsigned char smem[];
+     unsigned char* stage = smem;                                                 // [2][STEPS] rows
+     float (*ysb)[STEPS][DV] = reinterpret_cast<float (*)[STEPS][DV]>(smem + 2 * STAGE);
+@@ -221,7 +241,7 @@ __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const _
+                     if (ys_out) ys_out[((size_t)(r0 + rr) * NV + hv) * DV + row] = o;
+                 }
+             }
+-            norm_rows<NK, NV>(ysb[bi & 1], P, norm_w, eps, out, xs, r0, n, hv, rinv);  // on the chain: it would wait at the barrier
++            norm_rows<NK, NV, EMIT_Q8>(ysb[bi & 1], P, norm_w, eps, out, xs, r0, n, hv, rinv, aq, as);  // on the chain: it would wait at the barrier
+         }
+         __syncthreads();
+     }
+@@ -230,6 +250,13 @@ __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const _
+         for (int l = 0; l < L; ++l)
+ #pragma unroll
+             for (int i = 0; i < 4; ++i) state_out[sbase + (l * TPR + t) * 4 + i] = s[l][i];
++        if constexpr (EMIT_Q8) {
++            const int h = threadIdx.x >> 7, cp = threadIdx.x & 127;
++            for (int r = rows + h; r < m_pad; r += 2) {
++                aq[(size_t)r * NV * DV + hv * DV + cp] = 0u;
++                if ((cp & 31) == 0) as[(size_t)r * (NV * DV / 32) + hv * (DV / 32) + (cp >> 5)] = 127u;
++            }
++        }
+     }
+ }
+ }  // namespace gdn_fused
+@@ -255,3 +282,23 @@ extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused_h8
+     // the marks run with whole heads only: a rank's half set never cuts
+     gdn_fused::run<8, TF_FLASHNEXT_NV / 2, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
+ }
++
++extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused_q8(
++        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
++        const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
++        const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
++        float* __restrict__ ys_out, int cut0, float* cut0_state, int cut1, float* cut1_state,
++        uint8_t* __restrict__ aq, uint8_t* __restrict__ as, int m_pad) {
++    if (cut0 == 0 && cut1 == 0)
++        gdn_fused::run<16, TF_FLASHNEXT_NV, false, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr, aq, as, m_pad);
++    else
++        gdn_fused::run<16, TF_FLASHNEXT_NV, true, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, cut0, cut0_state, cut1, cut1_state, aq, as, m_pad);
++}
++
++extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused_h8_q8(
++        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
++        const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
++        const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
++        float* __restrict__ ys_out, uint8_t* __restrict__ aq, uint8_t* __restrict__ as, int m_pad) {
++    gdn_fused::run<8, TF_FLASHNEXT_NV / 2, false, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr, aq, as, m_pad);
++}
+diff --git a/zig/kernels/cuda/flashnext_gdn_lanes.cuh b/zig/kernels/cuda/flashnext_gdn_lanes.cuh
+index adfdf447d..6ac87a2de 100644
+--- a/zig/kernels/cuda/flashnext_gdn_lanes.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_lanes.cuh
+@@ -16,13 +16,12 @@ struct Lanes {
+     Lane l[MAXL];
+     int n;
+ };
+-}  // namespace fn_lanes
+ 
+-// Each lane's rows and conv window into its keep (the lone pass's two copies), 16 bytes a thread.
+-extern "C" __global__ void fn_gdn_lanes_keep(const fn_lanes::Lanes t) {
++template <int LNK, int LNV>
++__device__ __forceinline__ void keep_body(const Lanes& t) {
+     using namespace fn_gdn;
+-    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+-    const fn_lanes::Lane& l = t.l[blockIdx.y];
++    constexpr int C = G<LNK, LNV>::C, PW = G<LNK, LNV>::PW;
++    const Lane& l = t.l[blockIdx.y];
+     const long long nproj = (long long)l.rows * PW * 2 / 16, nhist = (long long)(TAPS - 1) * C * 2 / 16;
+     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < nproj + nhist; i += (long long)gridDim.x * blockDim.x) {
+         if (i < nproj) {
+@@ -31,41 +30,81 @@ extern "C" __global__ void fn_gdn_lanes_keep(const fn_lanes::Lanes t) {
+     }
+ }
+ 
+-// fn_gdn_front (or, with a log, fn_gdn_front_log) of every lane: grid (the widest lane's rows, NK + NV, lanes).
+-extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_front(
++template <int LNK, int LNV, bool ALLOW_LOG>
++__device__ __forceinline__ void front_body(
+         const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+         float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb, int log_rows,
+-        const fn_lanes::Lanes t) {
++        const Lanes& t) {
+     using namespace fn_gdn;
+-    const fn_lanes::Lane& l = t.l[blockIdx.z];
++    const Lane& l = t.l[blockIdx.z];
+     if ((int)blockIdx.x >= l.rows) return;
+-    float* q = qn + (size_t)l.row0 * NK * DK;
+-    if (l.log) {
+-        float* vl = l.log + (size_t)log_rows * NK * DK;
+-        gdn_front<NK, NV, true>(l.proj, l.conv, cw, a_log, dt_bias, q, l.log, vl, vl + (size_t)log_rows * NV * DV, l.ctl, log_rows);
+-    } else {
+-        gdn_front<NK, NV, false>(l.proj, l.conv, cw, a_log, dt_bias, q, kn + (size_t)l.row0 * NK * DK, v + (size_t)l.row0 * NV * DV,
+-                         gb + (size_t)l.row0 * NV * 2, nullptr, 1);
++    float* q = qn + (size_t)l.row0 * LNK * DK;
++    if constexpr (ALLOW_LOG) {
++        if (l.log) {
++            float* vl = l.log + (size_t)log_rows * LNK * DK;
++            gdn_front<LNK, LNV, true>(l.proj, l.conv, cw, a_log, dt_bias, q, l.log, vl, vl + (size_t)log_rows * LNV * DV, l.ctl, log_rows);
++            return;
++        }
+     }
++    gdn_front<LNK, LNV, false>(l.proj, l.conv, cw, a_log, dt_bias, q, kn + (size_t)l.row0 * LNK * DK, v + (size_t)l.row0 * LNV * DV,
++                     gb + (size_t)l.row0 * LNV * 2, nullptr, 1);
+ }
+ 
+-// Every lane's chain (with a log fn_gdn_rows_late, else fn_gdn_rows_to or in place): grid (NV, DV / 16, lanes).
+-extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain(
++template <int LNK, int LNV, bool ALLOW_LOG>
++__device__ __forceinline__ void chain_body(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v, const float* __restrict__ gb,
+-        float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::Lanes t) {
++        float* __restrict__ ys, int log_rows, int store_above, const Lanes& t) {
+     using namespace fn_gdn;
+-    const fn_lanes::Lane& l = t.l[blockIdx.z];
+-    const float* q = qn + (size_t)l.row0 * NK * DK;
+-    float* y = ys + (size_t)l.row0 * NV * DV;
+-    if (l.log) gdn_rows_late(q, l.log, l.ctl, log_rows, store_above, l.state, l.state_out, l.rows, y);
+-    else gdn_rows<NK, NV>(q, kn + (size_t)l.row0 * NK * DK, v + (size_t)l.row0 * NV * DV, gb + (size_t)l.row0 * NV * 2, l.state,
+-                  l.state_out ? l.state_out : l.state, l.rows, y);
++    const Lane& l = t.l[blockIdx.z];
++    const float* q = qn + (size_t)l.row0 * LNK * DK;
++    float* y = ys + (size_t)l.row0 * LNV * DV;
++    if constexpr (ALLOW_LOG) {
++        if (l.log) {
++            gdn_rows_late(q, l.log, l.ctl, log_rows, store_above, l.state, l.state_out, l.rows, y);
++            return;
++        }
++    }
++    gdn_rows<LNK, LNV>(q, kn + (size_t)l.row0 * LNK * DK, v + (size_t)l.row0 * LNV * DV, gb + (size_t)l.row0 * LNV * 2, l.state,
++              l.state_out ? l.state_out : l.state, l.rows, y);
+ }
+ 
+-// Every lane's conv window moved on past its rows: grid (C / 256 rounded up, lanes).
+-extern "C" __global__ void fn_gdn_lanes_shift(const fn_lanes::Lanes t) {
++template <int LNK, int LNV>
++__device__ __forceinline__ void shift_body(const Lanes& t) {
+     using namespace fn_gdn;
+-    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+-    const fn_lanes::Lane& l = t.l[blockIdx.y];
++    constexpr int C = G<LNK, LNV>::C, PW = G<LNK, LNV>::PW;
++    const Lane& l = t.l[blockIdx.y];
+     shift_window(l.conv, l.proj, PW, l.rows, TAPS - 1, C);
+ }
++}  // namespace fn_lanes
++
++extern "C" __global__ void fn_gdn_lanes_keep(const fn_lanes::Lanes t) { fn_lanes::keep_body<16, TF_FLASHNEXT_NV>(t); }
++extern "C" __global__ void fn_gdn_lanes_keep_h8(const fn_lanes::Lanes t) { fn_lanes::keep_body<8, TF_FLASHNEXT_NV / 2>(t); }
++
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_front(
++        const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
++        float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb, int log_rows,
++        const fn_lanes::Lanes t) {
++    fn_lanes::front_body<16, TF_FLASHNEXT_NV, true>(cw, a_log, dt_bias, qn, kn, v, gb, log_rows, t);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_front_h8(
++        const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
++        float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb, int log_rows,
++        const fn_lanes::Lanes t) {
++    fn_lanes::front_body<8, TF_FLASHNEXT_NV / 2, false>(cw, a_log, dt_bias, qn, kn, v, gb, log_rows, t);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain(
++        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v, const float* __restrict__ gb,
++        float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::Lanes t) {
++    fn_lanes::chain_body<16, TF_FLASHNEXT_NV, true>(qn, kn, v, gb, ys, log_rows, store_above, t);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain_h8(
++        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v, const float* __restrict__ gb,
++        float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::Lanes t) {
++    fn_lanes::chain_body<8, TF_FLASHNEXT_NV / 2, false>(qn, kn, v, gb, ys, log_rows, store_above, t);
++}
++
++extern "C" __global__ void fn_gdn_lanes_shift(const fn_lanes::Lanes t) { fn_lanes::shift_body<16, TF_FLASHNEXT_NV>(t); }
++extern "C" __global__ void fn_gdn_lanes_shift_h8(const fn_lanes::Lanes t) { fn_lanes::shift_body<8, TF_FLASHNEXT_NV / 2>(t); }
+diff --git a/zig/kernels/cuda/route_rows.cu b/zig/kernels/cuda/route_rows.cu
+index 7dbd02c4a..e08b9a6f4 100644
+--- a/zig/kernels/cuda/route_rows.cu
++++ b/zig/kernels/cuda/route_rows.cu
+@@ -180,7 +180,7 @@ tf_route_fused_plan(const __nv_bfloat16* __restrict__ X, int x_ld,
+                     int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS, int shared,
+                     unsigned* __restrict__ DONE,
+                     int* __restrict__ members, int* __restrict__ items, int* __restrict__ counts,
+-                    int T) {
++                    int T, int EP_FIRST, int EP_COUNT) {
+     __shared__ unsigned ticket;
+     __shared__ int pk[256];
+     __shared__ int cnt[288];
+@@ -231,15 +231,16 @@ tf_route_fused_plan(const __nv_bfloat16* __restrict__ X, int x_ld,
+             const int p = r * SLOTS + lane;
+             PICK[p] = pick;
+             WTS[p] = rbf(__fdiv_rn(mine, total));
+-            pk[p] = pick;
+-            atomicAdd(&cnt[pick], 1);
++            const int le = (pick >= EP_FIRST && pick < EP_FIRST + EP_COUNT) ? (pick - EP_FIRST) : EP_COUNT;
++            pk[p] = le;
++            atomicAdd(&cnt[le], 1);
+         }
+         if (shared && lane == 0) {
+             const int p = r * SLOTS + TOPK;
+             PICK[p] = NE;
+             WTS[p] = rbf(tf_sigmoid(rbf(__ldcg(row + NE))));
+-            pk[p] = NE;
+-            atomicAdd(&cnt[NE], 1);
++            pk[p] = EP_COUNT;
++            atomicAdd(&cnt[EP_COUNT], 1);
+         }
+     }
+     if (tid == 0) DONE[0] = 0u;
+@@ -247,7 +248,8 @@ tf_route_fused_plan(const __nv_bfloat16* __restrict__ X, int x_ld,
+ 
+     for (int ch = wp; ch < 9; ch += 4) {
+         const int e = ch * 32 + lane;
+-        const int c = (e < E) ? cnt[e] : 0;
++        const int LE = EP_COUNT + 1;
++        const int c = (e < LE) ? cnt[e] : 0;
+         const int ni = (c + T - 1) / T;
+         int mc = c, ic = ni;
+         #pragma unroll
+@@ -275,7 +277,8 @@ tf_route_fused_plan(const __nv_bfloat16* __restrict__ X, int x_ld,
+         if (lane == 8) counts[0] = pi;
+     }
+     __syncthreads();
+-    for (int e = tid; e < E; e += 128) {
++    const int LE = EP_COUNT + 1;
++    for (int e = tid; e < LE; e += 128) {
+         const int ch = e >> 5;
+         const int m_off = off[e] + w_m_sum[ch];
+         const int i_off = n_it_arr[e] + w_i_sum[ch];
+diff --git a/zig/src/cuda/route_rows.zig b/zig/src/cuda/route_rows.zig
+index 925306538..d6a5fe371 100644
+--- a/zig/src/cuda/route_rows.zig
++++ b/zig/src/cuda/route_rows.zig
+@@ -84,7 +84,7 @@ pub const RouteRows = struct {
+ };
+ 
+ /// Single-launch logits + topk + grouped plan for M <= 16, E <= 288, SLOTS <= 16 (100% bit-exact).
+-pub fn fusedPlan(g: *const RouteRows, s: Stream, x: u64, x_ld: usize, w: u64, out: u64, rows: usize, d: usize, e: usize, experts: usize, top_k: usize, picks: u64, wts: u64, slots: usize, shared: bool, done: u64, members: u64, items: u64, counts: u64, tile: usize) !bool {
++pub fn fusedPlan(g: *const RouteRows, s: Stream, x: u64, x_ld: usize, w: u64, out: u64, rows: usize, d: usize, e: usize, experts: usize, top_k: usize, picks: u64, wts: u64, slots: usize, shared: bool, done: u64, members: u64, items: u64, counts: u64, tile: usize, ep_first: usize, ep_count: usize) !bool {
+     if (rows == 0 or rows > 16 or e != experts + @intFromBool(shared) or e > 288 or experts > 256 or slots > 16 or rows * slots > 256) return false;
+     if (d % 16 != 0 or x_ld % 8 != 0 or x % 16 != 0 or w % 16 != 0 or top_k == 0 or top_k > 32) return false;
+     var a: launch_.Args = .{};
+@@ -102,6 +102,8 @@ pub fn fusedPlan(g: *const RouteRows, s: Stream, x: u64, x_ld: usize, w: u64, ou
+     a.add(items);
+     a.add(counts);
+     a.add(@as(i32, @intCast(tile)));
++    a.add(@as(i32, @intCast(ep_first)));
++    a.add(@as(i32, @intCast(ep_count)));
+     try launch_.launch(g.fused_plan_fn, .{ .grid = .{ .x = 1, .y = @intCast((e + 31) / 32), .z = 1 }, .block = .{ .x = 128 }, .shared = few_shared }, s, &a);
+     return true;
+ }
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 0453854e7..75b269557 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -258,11 +258,19 @@ pub fn Pass(comptime Tri: type) type {
+             const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
+             const cuts = try marks.cuts(self, li, fused);
+             if (fused and keep.log != 0) return error.UnexpectedTensor;
++            const gdn_q8_mp: ?usize = if (fused and n >= 128 and (self.zero_slices or (lw.dense_cut != null and lw.out.native != null and lw.out.native.?.n == dims))) blk: {
++                _ = self.k.mxfp8_tc orelse break :blk null;
++                const w = lw.out.native orelse break :blk null;
++                break :blk @import("cuda_mxfp8_tc.zig").Tc.mPadFor(n, h.valueDim(), w);
++            } else null;
+             if (fused) {
+                 // the three in one kernel a value head: the same per-row op sequences, no fp32 rows through memory
+                 const st = self.seq.state[li].ptr;
+                 const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
+-                try gdn_fused.launch(g.fused, self.stream, in, n, s.gout, s.gxs);
++                if (gdn_q8_mp) |mp| {
++                    const tc = &self.k.mxfp8_tc.?;
++                    try gdn_fused.launchQ8(g.fused_q8, self.stream, in, n, s.gout, s.gxs, tc.aq.ptr, tc.as.ptr, mp);
++                } else try gdn_fused.launch(g.fused, self.stream, in, n, s.gout, s.gxs);
+             } else if (self.lanes.len == 0 and keep.log != 0) {
+                 // pending rows (one GPU, whole heads: --tp refuses them): the window goes into the log after them
+                 try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
+@@ -295,7 +303,7 @@ pub fn Pass(comptime Tri: type) type {
+             }
+             if (!fused) try gdn_fused.norm(g.norm, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
+             if (self.lanes.len == 0) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
+-            self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
++            self.out_slices = try split_lane.outPreQuant(self, s.gout, s.gxs, lw, gdn_q8_mp != null);
+         }
+ 
+         /// fn_gdn_front over `rows` projection rows after the conv window `conv`.
+@@ -376,8 +384,19 @@ pub fn Pass(comptime Tri: type) type {
+                 }
+             } else try self.attnRows(lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao });
+             const gated = if (keep.gated != 0) keep.gated else s.gated;
+-            try self.tri.attnGate(s.ao, pa, gated, s.gxs_attn, n, pn, h.q, head_dim);
+-            self.out_slices = try split_lane.out(self, gated, s.gxs_attn, lw);
++            const attn_q8_mp: ?usize = if (n >= 128 and self.tri.own != null and self.tri.set == null and (self.zero_slices or (lw.dense_cut != null and lw.out.native != null and lw.out.native.?.n == dims))) blk: {
++                _ = self.k.mxfp8_tc orelse break :blk null;
++                const w = lw.out.native orelse break :blk null;
++                break :blk @import("cuda_mxfp8_tc.zig").Tc.mPadFor(n, h.valueDim(), w);
++            } else null;
++            if (attn_q8_mp) |mp| {
++                const tc = &self.k.mxfp8_tc.?;
++                try self.tri.own.?.attnGateQ8(self.stream, s.ao, pa, gated, s.gxs_attn, n, mp, pn, h.q, head_dim, tc.aq.ptr, tc.as.ptr);
++                self.out_slices = try split_lane.outPreQuant(self, gated, s.gxs_attn, lw, true);
++            } else {
++                try self.tri.attnGate(s.ao, pa, gated, s.gxs_attn, n, pn, h.q, head_dim);
++                self.out_slices = try split_lane.out(self, gated, s.gxs_attn, lw);
++            }
+         }
+ 
+         /// Where attnRows reads its rows' positions (16 bytes apart) and writes queries, indexer queries and outputs.
+@@ -447,9 +466,9 @@ pub fn Pass(comptime Tri: type) type {
+             const pairs = n * s.slots;
+             try self.copy(keep.moe_x, s.mixed, n * dims * 2);
+             const plan: cuda.grouped.Plan = .{ .members = s.members, .items = s.items, .counts = s.counts, .rank = s.rank, .hist = s.hist };
+-            const can_fast_plan = (n <= 16 and keep.moe_ids == 0 and keep.moe_wts == 0 and lw.native_experts != null and lw.native_experts.?.world == 1 and lw.native_experts.?.experts.format == .nvfp4 and @import("cuda_nvfp4_tile.zig").size(self.k, n) == 16);
++            const can_fast_plan = (n <= 16 and keep.moe_ids == 0 and keep.moe_wts == 0 and lw.native_experts != null and lw.native_experts.?.world <= 2 and lw.native_experts.?.experts.format == .nvfp4 and @import("cuda_nvfp4_tile.zig").size(self.k, n) == 16);
+             const planned = if (can_fast_plan and comptime @hasDecl(@TypeOf(self.tri), "routerTopkPlan"))
+-                try self.tri.routerTopkPlan(s.mixed, lw.router.ptr, s.router_l, dims, n, s.picks, s.wts, s.slots, plan.members, plan.items, plan.counts, 16)
++                try self.tri.routerTopkPlan(s.mixed, lw.router.ptr, s.router_l, dims, n, s.picks, s.wts, s.slots, plan.members, plan.items, plan.counts, 16, lw.native_experts.?.experts.first, lw.native_experts.?.experts.count)
+             else
+                 false;
+             if (!planned) {
+diff --git a/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig b/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig
+index 426084940..d8471e842 100644
+--- a/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig
++++ b/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig
+@@ -28,14 +28,15 @@ pub fn on() bool {
+ /// A shared pass's DeltaNet steps, one launch each; false: the caller loops (off, one lane, many, TP, half the heads).
+ pub fn once(self: anytype, lw: *const Layer, layer: usize, li: usize) !bool {
+     const groups = lanes32();
+-    if (!on() or self.lanes.len < 2 or (!groups and self.lanes.len > gdn_lanes_max) or self.m.collective != null or !lw.heads.eql(.full)) return false;
++    const full = lw.heads.eql(.full);
++    if (!on() or self.lanes.len < 2 or (!groups and self.lanes.len > gdn_lanes_max) or (!full and !lw.heads.eql(.half))) return false;
+     const s = self.s;
+     var row0: usize = 0;
+     for (self.lanes) |l| {
+         if (l.rows >= 64) return false;
+         const lk: LayerKeep = if (l.keep) |kp| kp.layers[layer] else .{};
+         if (lk.log != 0 and lk.state_out == 0) return error.UnexpectedTensor;
+-        const proj = s.proj + row0 * gdn.proj_width * 2;
++        const proj = s.proj + row0 * lw.heads.projWidth() * 2;
+         for ([_]u64{ proj, l.seq.conv[li].ptr, lk.proj, lk.hist }) |p| if (p % 16 != 0) return false;
+         row0 += l.rows;
+     }
+@@ -62,17 +63,19 @@ fn group(self: anytype, lw: *const Layer, layer: usize, li: usize, lanes: anytyp
+     var keeps = false;
+     for (lanes, t.l[0..lanes.len]) |l, *x| {
+         const lk: LayerKeep = if (l.keep) |kp| kp.layers[layer] else .{};
+-        const proj = s.proj + row0 * gdn.proj_width * 2;
++        const proj = s.proj + row0 * lw.heads.projWidth() * 2;
+         x.* = .{ .proj = proj, .conv = l.seq.conv[li].ptr, .state = l.seq.state[li].ptr, .state_out = lk.state_out, .log = lk.log, .ctl = lk.log_ctl, .keep_proj = lk.proj, .keep_hist = lk.hist, .row0 = @intCast(row0), .rows = @intCast(l.rows) };
+         keeps = keeps or lk.proj != 0 or lk.hist != 0;
+         widest = @max(widest, l.rows);
+         row0 += l.rows;
+     }
+     const n: u32 = @intCast(lanes.len);
++    const h = lw.heads;
++    const full = h.eql(.full);
+     if (keeps) {
+         var a: cuda.Args = .{};
+         a.add(t);
+-        try cuda.launch.launch(self.k.lanes_keep, .{ .grid = .{ .x = 64, .y = n }, .block = .{ .x = 256 } }, self.stream, &a);
++        try cuda.launch.launch(if (full) self.k.lanes_keep else self.k.lanes_keep_h8, .{ .grid = .{ .x = 64, .y = n }, .block = .{ .x = 256 } }, self.stream, &a);
+     }
+     var f: cuda.Args = .{};
+     f.add(lw.cw.ptr);
+@@ -84,7 +87,7 @@ fn group(self: anytype, lw: *const Layer, layer: usize, li: usize, lanes: anytyp
+     f.add(s.ggb);
+     f.add(cint(parts.late_rows));
+     f.add(t);
+-    try cuda.launch.launch(self.k.lanes_front, .{ .grid = .{ .x = @intCast(widest), .y = gdn.nk + gdn.nv, .z = n }, .block = .{ .x = 256 } }, self.stream, &f);
++    try cuda.launch.launch(if (full) self.k.lanes_front else self.k.lanes_front_h8, .{ .grid = .{ .x = @intCast(widest), .y = h.nk + h.nv, .z = n }, .block = .{ .x = 256 } }, self.stream, &f);
+     var c: cuda.Args = .{};
+     c.add(s.gq);
+     c.add(s.gk);
+@@ -94,10 +97,10 @@ fn group(self: anytype, lw: *const Layer, layer: usize, li: usize, lanes: anytyp
+     c.add(cint(parts.late_rows));
+     c.add(cint(parts.late_store));
+     c.add(t);
+-    try cuda.launch.launch(self.k.lanes_chain, .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16, .z = n }, .block = .{ .x = 128 } }, self.stream, &c);
++    try cuda.launch.launch(if (full) self.k.lanes_chain else self.k.lanes_chain_h8, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 16, .z = n }, .block = .{ .x = 128 } }, self.stream, &c);
+     var w: cuda.Args = .{};
+     w.add(t);
+-    try cuda.launch.launch(self.k.lanes_shift, .{ .grid = .{ .x = @intCast((gdn.conv_dim + 255) / 256), .y = n }, .block = .{ .x = 256 } }, self.stream, &w);
++    try cuda.launch.launch(if (full) self.k.lanes_shift else self.k.lanes_shift_h8, .{ .grid = .{ .x = @intCast((h.convDim() + 255) / 256), .y = n }, .block = .{ .x = 256 } }, self.stream, &w);
+ }
+ 
+ test {
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index 39020759a..efebb1731 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -78,6 +78,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+     const s = self.s;
+     if (self.m.head.n == vocab) {
++        if (self.m.collective) |c| if (c.rank != 0) return;
+         if (self.m.head2) |h2| if (n <= @import("cuda_head2.zig").max_rows) return h2.run(self, out, n);
+         _ = try self.lane(s.mixed, s.xsm, self.m.head, out, s.dummy, n, 1);
+         return;
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 52b523d87..5258f14bd 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -17,11 +17,13 @@ pub const Gdn = struct {
+     chain_tpr: cuda.Function,
+     /// front + chain + gated norm in one kernel a value head (prompt passes of 64 rows or more).
+     fused: cuda.Function,
++    fused_q8: cuda.Function,
+     norm: cuda.Function,
+ 
+     /// The entry point of `field` for the full heads (suffix "") or a twin set (suffix "_h8").
+     pub fn symbol(comptime field: []const u8, comptime suffix: [:0]const u8) [:0]const u8 {
+-        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .norm = "fn_gdn_norm" };
++        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .fused_q8 = "fn_gdn_fused", .norm = "fn_gdn_norm" };
++        if (comptime std.mem.eql(u8, field, "fused_q8")) return "fn_gdn_fused" ++ suffix ++ "_q8";
+         return @field(names, field) ++ suffix;
+     }
+ 
+@@ -30,6 +32,7 @@ pub const Gdn = struct {
+         inline for (@typeInfo(Gdn).@"struct".field_names) |name| @field(g, name) = try m.function(symbol(name, suffix));
+         try g.chain_tpr.allowDynamicShared(chain_tpr_smem);
+         try g.fused.allowDynamicShared(gdn_fused_smem);
++        try g.fused_q8.allowDynamicShared(gdn_fused_smem);
+         return g;
+     }
+ };
+@@ -101,10 +104,16 @@ pub const Kernels = struct {
+     lanes_front: cuda.Function,
+     lanes_chain: cuda.Function,
+     lanes_shift: cuda.Function,
++    lanes_keep_h8: cuda.Function,
++    lanes_front_h8: cuda.Function,
++    lanes_chain_h8: cuda.Function,
++    lanes_shift_h8: cuda.Function,
+     /// A rolled-back lane's conv windows and n-gram tail in one launch (pending rows).
+     late_roll: cuda.Function,
+     sum: cuda.Function,
+     moe_sum: cuda.Function,
++    moe_sum_bf16: cuda.Function,
++    bf16_to_f32: cuda.Function,
+     copy_cols: cuda.Function,
+     ep_picks: cuda.Function,
+     shift: cuda.Function,
+@@ -154,6 +163,8 @@ pub const Kernels = struct {
+         errdefer if (k.hc_q8) |*h| h.unload();
+         k.sum = try k.batch.function("fn_sum_slices");
+         k.moe_sum = try k.batch.function("fn_moe_sum");
++        k.moe_sum_bf16 = try k.batch.function("fn_moe_sum_bf16");
++        k.bf16_to_f32 = try k.batch.function("fn_bf16_to_f32");
+         k.copy_cols = try k.batch.function("fn_copy_cols");
+         k.ep_picks = try k.batch.function("fn_ep_picks");
+         k.shift = try k.batch.function("fn_shift_window");
+@@ -167,6 +178,10 @@ pub const Kernels = struct {
+         k.lanes_front = try k.batch.function("fn_gdn_lanes_front");
+         k.lanes_chain = try k.batch.function("fn_gdn_lanes_chain");
+         k.lanes_shift = try k.batch.function("fn_gdn_lanes_shift");
++        k.lanes_keep_h8 = try k.batch.function("fn_gdn_lanes_keep_h8");
++        k.lanes_front_h8 = try k.batch.function("fn_gdn_lanes_front_h8");
++        k.lanes_chain_h8 = try k.batch.function("fn_gdn_lanes_chain_h8");
++        k.lanes_shift_h8 = try k.batch.function("fn_gdn_lanes_shift_h8");
+         k.late_roll = try k.batch.function("fn_late_roll");
+         return k;
+     }
+diff --git a/zig/src/families/flashnext/cuda_batch_moe.zig b/zig/src/families/flashnext/cuda_batch_moe.zig
+index 847288d20..bda4eb7c7 100644
+--- a/zig/src/families/flashnext/cuda_batch_moe.zig
++++ b/zig/src/families/flashnext/cuda_batch_moe.zig
+@@ -29,3 +29,15 @@ pub fn sumSlots(self: anytype, r0: usize, rows: usize) !void {
+     a.add(batch.cint(s.slots));
+     try cuda.launch.launch(self.k.moe_sum, .{ .grid = .{ .x = @intCast(rows), .y = dims / 256 }, .block = .{ .x = 256 } }, self.stream, &a);
+ }
++
++/// Same ordered slot sum, rounded directly to BF16 in `out_bf16` for 2x-smaller TP=2 AllReduce.
++pub fn sumSlotsBf16(self: anytype, r0: usize, rows: usize, out_bf16: u64) !void {
++    const s = self.s;
++    var a: cuda.Args = .{};
++    a.add(s.y + r0 * s.slots * dims * 4);
++    a.add(s.wts + r0 * s.slots * 4);
++    a.add(out_bf16 + r0 * dims * 2);
++    a.add(batch.cint(dims));
++    a.add(batch.cint(s.slots));
++    try cuda.launch.launch(self.k.moe_sum_bf16, .{ .grid = .{ .x = @intCast(rows), .y = dims / 256 }, .block = .{ .x = 256 } }, self.stream, &a);
++}
+diff --git a/zig/src/families/flashnext/cuda_batch_ops.zig b/zig/src/families/flashnext/cuda_batch_ops.zig
+index 381d428c1..2a5ff82aa 100644
+--- a/zig/src/families/flashnext/cuda_batch_ops.zig
++++ b/zig/src/families/flashnext/cuda_batch_ops.zig
+@@ -42,3 +42,14 @@ pub fn copyCols(k: *const Kernels, stream: cuda.Stream, src: u64, src_pitch: usi
+     a.add(cint(width));
+     try cuda.launch.launch(k.copy_cols, .{ .grid = .{ .x = @intCast(cdiv(width, 256)), .y = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &a);
+ }
++
++/// Unpack `count` (multiple of 4) BF16 values at `src` into FP32 at `dst`.
++pub fn bf16ToF32(k: anytype, stream: cuda.Stream, src: u64, dst: u64, count: usize) !void {
++    if (count == 0) return;
++    const n4 = count / 4;
++    var a: cuda.Args = .{};
++    a.add(src);
++    a.add(dst);
++    a.add(cint(n4));
++    try cuda.launch.launch(k.bf16_to_f32, .{ .grid = .{ .x = @intCast(cdiv(n4, 256)) }, .block = .{ .x = 256 } }, stream, &a);
++}
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index 9adfcd959..d4a6c93d4 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -42,7 +42,8 @@ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+         try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+         try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+     }
+-    try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
++    const width = if (native.split_fast) native.shared_width / 2 else native.shared_width;
++    try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, width);
+     try down(pass, st, s.shared_act, native, n);
+ }
+ 
+@@ -50,17 +51,18 @@ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usize) !void {
+     const s = pass.s;
+     const w = native.shared[2].native.?;
+-    if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims))
+-        return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
++    const width = if (native.split_fast) native.shared_width / 2 else native.shared_width;
++    if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, width, s.slots * dims))
++        return pass.k.native_lane.matmulF32Strided(st, input, width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
+     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+-    try pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
++    try pass.k.nativeMatmul(st, input, width, n, w, s.shared_out, s.native_part, .f32);
+     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
+ }
+ 
+ /// After y is cleared: the shared expert forked onto the side stream (one GPU, not a prompt fill), or null.
+ pub fn fork(pass: anytype, native: anytype, n: usize) !?Side {
+     const x = pass.s.side orelse return null;
+-    if (native.rank != 0 or native.world != 1 or pass.hooks.prompt) return null;
++    if (((native.rank != 0 or native.world != 1) and !native.split_fast) or pass.hooks.prompt) return null;
+     try x.fork.record(pass.stream);
+     try x.stream.wait(x.fork);
+     try run(pass, x.stream, native, n);
+@@ -71,5 +73,5 @@ pub fn fork(pass: anytype, native: anytype, n: usize) !?Side {
+ /// After the routed experts: the forked shared expert joined, or run here on rank 0 as before.
+ pub fn join(pass: anytype, side: ?Side, native: anytype, n: usize) !void {
+     if (side) |x| return pass.stream.wait(x.join);
+-    if (native.rank == 0) try run(pass, pass.stream, native, n);
++    if (native.rank == 0 or native.split_fast) try run(pass, pass.stream, native, n);
+ }
+diff --git a/zig/src/families/flashnext/cuda_collective.zig b/zig/src/families/flashnext/cuda_collective.zig
+index cec68f27e..1218c412c 100644
+--- a/zig/src/families/flashnext/cuda_collective.zig
++++ b/zig/src/families/flashnext/cuda_collective.zig
+@@ -150,6 +150,16 @@ pub const Collective = struct {
+         try c.wait(null, wire.deadline(c.timeout_ms));
+     }
+ 
++    /// BF16 sum is enqueued on the compute stream (2x less wire traffic than FP32 for large chunks).
++    pub fn sumBf16(c: *Collective, stream: cuda.Stream, values: u64, count: usize) !void {
++        if (c.failed or c.comm == null) return error.RankDisconnected;
++        if (count == 0) return;
++        errdefer c.abort();
++        try c.link.checkPeer();
++        try c.submitted(c.lib.api.ncclAllReduce(values, values, count, .bf16, .sum, c.comm, stream.handle));
++        try c.wait(null, wire.deadline(c.timeout_ms));
++    }
++
+     /// sum's FP32 sum of block `rank` of `values` (blocks of `count`) alone, left in place there: a reduce-scatter.
+     pub fn sumBlock(c: *Collective, stream: cuda.Stream, values: u64, count: usize) !void {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+diff --git a/zig/src/families/flashnext/cuda_dense_q8.zig b/zig/src/families/flashnext/cuda_dense_q8.zig
+index 29bfb4837..95f6da57c 100644
+--- a/zig/src/families/flashnext/cuda_dense_q8.zig
++++ b/zig/src/families/flashnext/cuda_dense_q8.zig
+@@ -61,6 +61,30 @@ pub fn single(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: [
+     return stitched(a, d, store, prefix, &.{""}, n, k);
+ }
+ 
++pub fn stitchedCut(a: std.mem.Allocator, d: *const cuda.Driver, store: *wt.Store, prefix: []const u8, parts: []const []const u8, ranges: []const pload.Ranges, n: usize, k: usize, sk: u32) !wt.Q4 {
++    if (!on()) return pload.loadStitchedCut(a, d, store, prefix, parts, ranges, n, k, sk);
++    const bytes = try pload.stitchCut(a, store, prefix, parts, ranges, n, k);
++    defer a.free(bytes);
++    var m = try rtn(a, bytes, n, k);
++    defer m.deinit(a);
++    return pload.uploadMicro(a, d, m);
++}
++
++pub fn cut(a: std.mem.Allocator, d: *const cuda.Driver, store: *wt.Store, prefix: []const u8, n: usize, k: usize, c: @import("cuda_modelopt_experts.zig").Cut, axis: pload.Axis) !wt.Q4 {
++    if (!on()) return pload.loadCut(a, d, store, prefix, n, k, c, axis);
++    var buf: [512]u8 = undefined;
++    const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}));
++    if (t.dtype != .bf16) return error.UnsupportedQuantization;
++    if (!t.is(.bf16, &.{ n, k })) return error.UnexpectedTensor;
++    const bytes = try pload.cutBytes(a, t, c, axis);
++    defer a.free(bytes);
++    const rows = if (axis == .rows) c.width() else n;
++    const cols = if (axis == .rows) k else c.width();
++    var m = try rtn(a, bytes, rows, cols);
++    defer m.deinit(a);
++    return pload.uploadMicro(a, d, m);
++}
++
+ pub fn hc(a: std.mem.Allocator, d: *const cuda.Driver, store: *wt.Store, prefix: []const u8, inject: bool) !wt.HcW {
+     const n = wt.low + if (inject) wt.streams else @as(usize, 0);
+     const names: []const []const u8 = if (inject) &.{ ".input_mix_weight_down", ".block_inject_weight" } else &.{".input_mix_weight_down"};
+diff --git a/zig/src/families/flashnext/cuda_dense_split.zig b/zig/src/families/flashnext/cuda_dense_split.zig
+index 83fab5998..e7d450487 100644
+--- a/zig/src/families/flashnext/cuda_dense_split.zig
++++ b/zig/src/families/flashnext/cuda_dense_split.zig
+@@ -32,6 +32,16 @@ pub fn enabled() !bool {
+     return environment.read(bool, "TF_FLASHNEXT_SPLIT_DENSE", true);
+ }
+ 
++/// TF_FLASHNEXT_TP_FAST=1 (default): column-cut out_proj/o_proj/shared_down + local sumSlots for 1 AllReduce/sublayer.
++pub fn tpFast() bool {
++    return environment.read(bool, "TF_FLASHNEXT_TP_FAST", true) catch true;
++}
++
++/// TF_FLASHNEXT_TP_BF16=1 (default): AllReduce dense/MoE sums in BF16 for n >= 32 (2x less RoCEv2 wire traffic).
++pub fn tpBf16() bool {
++    return environment.read(bool, "TF_FLASHNEXT_TP_BF16", true) catch true;
++}
++
+ /// At two ranks with the setting on, a checkpoint whose deciders are BF16 splits; world 1 never reads the setting.
+ pub fn applies(store: anytype, world: usize) !bool {
+     if (world != 2 or !try enabled()) return false;
+diff --git a/zig/src/families/flashnext/cuda_gdn_fused.zig b/zig/src/families/flashnext/cuda_gdn_fused.zig
+index 5ca64e382..a5d847bb9 100644
+--- a/zig/src/families/flashnext/cuda_gdn_fused.zig
++++ b/zig/src/families/flashnext/cuda_gdn_fused.zig
+@@ -35,6 +35,24 @@ pub fn launch(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, out: u
+     try cuda.launch.launch(f, .{ .grid = .{ .x = in.heads.nv }, .block = .{ .x = parts.gdn_fused_threads }, .shared = parts.gdn_fused_smem }, stream, &a);
+ }
+ 
++pub fn launchQ8(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, out: u64, xs: u64, aq: u64, as: u64, m_pad: usize) !void {
++    var a: cuda.Args = .{};
++    for ([_]u64{ in.proj, in.conv, in.cw, in.a_log, in.dt, in.state, in.state_out }) |v| a.add(v);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(in.norm);
++    a.add(eps);
++    for ([_]u64{ out, xs, 0 }) |v| a.add(v);
++    std.debug.assert(in.heads.nv == gdn.nv or (in.cuts[0].row == 0 and in.cuts[1].row == 0));
++    if (in.heads.nv == gdn.nv) for (in.cuts) |c| {
++        a.add(@as(c_int, @intCast(c.row)));
++        a.add(c.state);
++    };
++    a.add(aq);
++    a.add(as);
++    a.add(@as(c_int, @intCast(m_pad)));
++    try cuda.launch.launch(f, .{ .grid = .{ .x = in.heads.nv }, .block = .{ .x = parts.gdn_fused_threads }, .shared = parts.gdn_fused_smem }, stream, &a);
++}
++
+ /// fn_gdn_norm over `rows` readouts ys: the gated norm into out, its sums into xs.
+ pub fn norm(f: cuda.Function, stream: cuda.Stream, ys: u64, proj: u64, norm_w: u64, out: u64, xs: u64, rows: usize, heads: Heads) !void {
+     var b: cuda.Args = .{};
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index aa71f8442..fdc40f7bb 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -62,6 +62,7 @@ const Fns = struct {
+     prep_media: cuda.Function,
+     pool_media: cuda.Function,
+     gate: cuda.Function,
++    gate_q8: cuda.Function,
+     pool: cuda.Function,
+     scores: cuda.Function,
+     scores_tile: cuda.Function,
+@@ -186,6 +187,7 @@ pub const Glue = struct {
+             .prep_media = try g.attn.function("fn_attn_prep_media"),
+             .pool_media = try g.attn.function("fn_qsa_pool_media"),
+             .gate = try g.attn.function("fn_attn_gate"),
++            .gate_q8 = try g.attn.function("fn_attn_gate_q8"),
+             .pool = try g.attn.function("fn_qsa_pool"),
+             .scores = try g.attn.function("fn_qsa_scores"),
+             .scores_tile = try g.attn.function("_ZN8qsa_tile6scoresILi8ELi4EEEvPK13__nv_bfloat16S3_PKiPfiiii"),
+@@ -278,6 +280,16 @@ pub const Glue = struct {
+         try go(g.f.gate, s, .{ rows, q_heads, 1 }, tile_head_dim, 0, &a);
+     }
+ 
++    pub fn attnGateQ8(g: *const Glue, s: cuda.Stream, o: u64, proj: u64, out: u64, xs: u64, rows: usize, m_pad: usize, pair_width: usize, q_heads: usize, head_dim: usize, aq: u64, as: u64) !void {
++        if (head_dim != tile_head_dim) return error.RowShape;
++        var a: cuda.Args = .{};
++        ptrs(&a, &.{ o, proj, out, xs });
++        ints(&a, &.{ pair_width, q_heads });
++        ptrs(&a, &.{ aq, as });
++        ints(&a, &.{rows});
++        try go(g.f.gate_q8, s, .{ m_pad, q_heads, 1 }, tile_head_dim, 0, &a);
++    }
++
+     /// Text positions, a bf16 cache: the layer's heads `h` and the whole indexer normed, roped and stored.
+     pub fn attnPrep(g: *const Glue, s: cuda.Stream, proj: u64, pos: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, eps: f32, rows: usize, h: Heads, pg: Pg) !void {
+         if (wt.head_dim != tile_head_dim) return error.RowShape;
+@@ -645,10 +657,10 @@ pub const Glue = struct {
+         return cuda.route_rows.fused(&g.route, s, x, x_stride, w, out, rows, wt.dims, wt.experts_n + 1, wt.experts_n, slots - 1, pick, wts, slots, true, done.ptr);
+     }
+ 
+-    pub fn routerTopkPlan(g: *const Glue, s: cuda.Stream, x: u64, w: u64, out: u64, x_stride: usize, rows: usize, pick: u64, wts: u64, slots: usize, members: u64, items: u64, counts: u64, tile: usize) !bool {
++    pub fn routerTopkPlan(g: *const Glue, s: cuda.Stream, x: u64, w: u64, out: u64, x_stride: usize, rows: usize, pick: u64, wts: u64, slots: usize, members: u64, items: u64, counts: u64, tile: usize, ep_first: usize, ep_count: usize) !bool {
+         if (!routerFastOn()) return false;
+         const done = g.route_done orelse return false;
+-        return cuda.route_rows.fusedPlan(&g.route, s, x, x_stride, w, out, rows, wt.dims, wt.experts_n + 1, wt.experts_n, slots - 1, pick, wts, slots, true, done.ptr, members, items, counts, tile);
++        return cuda.route_rows.fusedPlan(&g.route, s, x, x_stride, w, out, rows, wt.dims, wt.experts_n + 1, wt.experts_n, slots - 1, pick, wts, slots, true, done.ptr, members, items, counts, tile, ep_first, ep_count);
+     }
+ };
+ 
+diff --git a/zig/src/families/flashnext/cuda_kv_lanes.zig b/zig/src/families/flashnext/cuda_kv_lanes.zig
+index d2e0160e3..d40c89f2f 100644
+--- a/zig/src/families/flashnext/cuda_kv_lanes.zig
++++ b/zig/src/families/flashnext/cuda_kv_lanes.zig
+@@ -6,6 +6,8 @@ const prompt = @import("cuda_prompt.zig");
+ const pages = @import("cuda_pages.zig");
+ const mtp = @import("cuda_mtp.zig");
+ const wt = @import("cuda_prompt_wt.zig");
++const Heads = @import("cuda_heads.zig").Heads;
++const sizes = @import("cuda_seq_bytes.zig");
+ 
+ /// Rows past a request's prompt and reply its pages hold: one drafted window's, as many as the load's buffers hold.
+ pub fn windowRows() usize {
+@@ -42,9 +44,14 @@ const conv_bytes = mtp.conv_bytes;
+ const state_bytes = wt.state_n * 4;
+ const tail_bytes = wt.ple_tail_n * wt.wide * 2;
+ 
++/// A running stream's own states in its run at model heads `h`: DeltaNet conv tail, state, and n-gram tail.
++fn seqRunBytesFor(h: Heads) usize {
++    return wt.linear_n * (al(sizes.convBytes(h)) + al(sizes.stateBytes(h))) + al(tail_bytes);
++}
++
+ /// A running stream's own states in its run: each DeltaNet layer's convolution tail and state, the n-gram tail.
+ fn seqRunBytes() usize {
+-    return wt.linear_n * (al(conv_bytes) + al(state_bytes)) + al(tail_bytes);
++    return seqRunBytesFor(.full);
+ }
+ 
+ /// The MTP head a drafting lane runs: its draft vocabulary and the widest prompt chunk whose streams it keeps.
+@@ -170,7 +177,7 @@ pub const Pool = struct {
+         const none: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0, .borrowed = true };
+         @memset(conv, none);
+         @memset(state, none);
+-        return .{ .conv = conv, .state = state, .kc = kc, .vc = vc, .ikc = ikc, .pooled = pooled, .paged = paged, .tail = none, .history = .{ p.e.eos, p.e.eos }, .fed = 0, .logits = try gpa.alloc(u8, prompt.vocabulary * 2), .cap = 0 };
++        return .{ .heads = p.e.heads, .conv = conv, .state = state, .kc = kc, .vc = vc, .ikc = ikc, .pooled = pooled, .paged = paged, .tail = none, .history = .{ p.e.eos, p.e.eos }, .fed = 0, .logits = try gpa.alloc(u8, prompt.vocabulary * 2), .cap = 0 };
+     }
+ 
+     pub fn deinit(p: *Pool) void {
+@@ -254,17 +261,21 @@ pub const Pool = struct {
+ 
+     /// The lane's states as views of its run, laid out afresh (a kept window swaps state buffers with the head's).
+     fn mapStates(p: *Pool, seq: *prompt.Seq) !void {
+-        if (p.layout.runPages() * p.layout.pageBytes() < seqRunBytes()) return error.FlashNextRunTooShort;
++        const cb = sizes.convBytes(p.e.heads);
++        const sb = sizes.stateBytes(p.e.heads);
++        const rb = seqRunBytesFor(p.e.heads);
++        if (p.layout.runPages() * p.layout.pageBytes() < rb) return error.FlashNextRunTooShort;
+         const x = p.laneOf(seq).?;
+         try p.arena.ensure(@as(u64, x.run) * p.layout.pageBytes(), p.layout.runPages() * p.layout.pageBytes(), p.e.stream.handle);
++        seq.heads = p.e.heads;
+         var at = p.runBase(x);
+         for (seq.conv) |*b| {
+-            b.* = .{ .d = p.e.driver, .ptr = at, .len = conv_bytes, .borrowed = true };
+-            at += al(conv_bytes);
++            b.* = .{ .d = p.e.driver, .ptr = at, .len = cb, .borrowed = true };
++            at += al(cb);
+         }
+         for (seq.state) |*b| {
+-            b.* = .{ .d = p.e.driver, .ptr = at, .len = state_bytes, .borrowed = true };
+-            at += al(state_bytes);
++            b.* = .{ .d = p.e.driver, .ptr = at, .len = sb, .borrowed = true };
++            at += al(sb);
+         }
+         seq.tail = .{ .d = p.e.driver, .ptr = at, .len = tail_bytes, .borrowed = true };
+     }
+@@ -274,8 +285,9 @@ pub const Pool = struct {
+         const h = p.head orelse return error.FlashNextRunTooShort;
+         const x = p.laneOf(seq) orelse return error.UnknownStream;
+         const run_len = p.layout.runPages() * p.layout.pageBytes();
+-        if (run_len < seqRunBytes()) return error.FlashNextRunTooShort;
+-        return mtp.Draft.initIn(p.gpa, p.e.driver, cap, h.draft_n, h.rows, &x.seq.paged.?, p.runBase(x) + seqRunBytes(), run_len - seqRunBytes());
++        const rb = seqRunBytesFor(p.e.heads);
++        if (run_len < rb) return error.FlashNextRunTooShort;
++        return mtp.Draft.initInHeads(p.gpa, p.e.driver, cap, h.draft_n, h.rows, p.e.heads, &x.seq.paged.?, p.runBase(x) + rb, run_len - rb);
+     }
+ 
+     fn laneOf(p: *Pool, seq: *const prompt.Seq) ?*Lane {
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index b52ed10a2..6b3594d3f 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -300,11 +300,17 @@ pub fn Namespace(comptime Tri: type) type {
+                 // a contiguous lane's fixed-size buffers from the parts kept from an earlier stream
+                 var part_seq: ?cuda.DeviceBuffer = null;
+                 if (self.parts.on and self.ranks == null and from != .pool) part_seq = Parts.take(&self.parts.seqs, self.engine.driver, seq_parts.seqPartsBytes(self.engine.heads)) catch null;
+-                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r| r.create(cap) else if (from == .pool) self.kv.pool.?.open(cap) else if (part_seq) |b| seq_parts.newSeqIn(self.engine, cap, b) else self.engine.newSeq(cap)) catch |err| {
++                var opened_seq = (if (from == .pool) self.kv.pool.?.open(cap) else if (self.ranks) |r| r.create(cap) else if (part_seq) |b| seq_parts.newSeqIn(self.engine, cap, b) else self.engine.newSeq(cap)) catch |err| {
+                     if (part_seq) |b| Parts.give(&self.parts.seqs, self.gpa, b);
+                     self.lanes.removeByPtr(gop.key_ptr);
+                     return err;
+-                }, .from = from, .part_seq = part_seq };
++                };
++                if (from == .pool) if (self.ranks) |r| r.registerSeq(&opened_seq, cap) catch |err| {
++                    _ = self.kv.close(from, &opened_seq);
++                    self.lanes.removeByPtr(gop.key_ptr);
++                    return err;
++                };
++                gop.value_ptr.* = .{ .seq = opened_seq, .from = from, .part_seq = part_seq };
+                 self.kv.opened(from);
+                 const l = gop.value_ptr;
+                 l.seq.untaught = s.untaught;
+@@ -395,7 +401,12 @@ pub fn Namespace(comptime Tri: type) type {
+             snaps.dropPrepared(self, l);
+             lane_taps.detach(l);
+             if (l.draft) |*d| d.deinit();
+-            if (self.ranks) |r| r.drop(&l.seq) else if (!self.kv.close(l.from, &l.seq)) l.seq.deinit(self.gpa);
++            if (self.ranks) |r| {
++                if (l.from == .pool) {
++                    r.dropRemote(l.seq.rank_id);
++                    _ = self.kv.close(l.from, &l.seq);
++                } else r.drop(&l.seq);
++            } else if (!self.kv.close(l.from, &l.seq)) l.seq.deinit(self.gpa);
+             // the blocks after both: a state / spare swap may have left views of each in the other
+             if (l.part_draft) |b| Parts.give(&self.parts.drafts, self.gpa, b);
+             if (l.part_seq) |b| Parts.give(&self.parts.seqs, self.gpa, b);
+@@ -514,14 +525,14 @@ pub fn Namespace(comptime Tri: type) type {
+                     masks[r] = windows[wi].masks;
+                     positions[r] = windows[wi].positions[0];
+                 }
+-                const k = if (self.ranks == null) dd.sharedK(sms[0..n], masks[0..n]) else null;
++                const k = dd.sharedK(sms[0..n], masks[0..n]);
+                 if (k == null) {
+                     if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
+                     for (seqs[at..][0..n], at_window[at..][0..n]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
+                     continue;
+                 }
+                 if (self.device_draw == null) self.device_draw = try dd.Draw.init(self.gpa, self.engine.driver);
+-                try self.engine.roundTo(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr, false);
++                if (self.ranks) |r| try r.roundTo(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr, false) else try self.engine.roundTo(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr, false);
+                 const h2_mod = @import("cuda_head2.zig");
+                 if (!self.engine.head2_full and h2_mod.compactOn() and self.engine.head2 != null and self.engine.head2.?.keep <= 2048 and n <= h2_mod.max_rows) {
+                     try dd.rowsCompact(&self.device_draw.?, &self.engine.head2.?, self.engine.stream.*, self.gpa, k.?, sms[0..n], positions[0..n], on_device[0..n]);
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 6fe1da8e5..05b39dffd 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -37,7 +37,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     if (o.slide and (mode != .affine or o.tp != 1)) return error.UnsupportedLearningFormat;
+     if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
+     const page_tokens = try @import("cuda_kv_lanes.zig").paging();
+-    if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
++    if (page_tokens > 0 and (o.slide or captured != null)) return error.FlashNextPagesUnsupported;
+     // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
+     const Draft = @import("cuda_mtp_draft.zig").Draft;
+     const late_fits = o.tp == 1;
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index 551e6db55..374458b04 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -449,10 +449,10 @@ pub const Tri = struct {
+         return g.routerTopk(t.s, x, w, out, x_stride, rows, pick, wts, slots);
+     }
+ 
+-    pub fn routerTopkPlan(t: Tri, x: u64, w: u64, out: u64, x_stride: usize, rows: usize, pick: u64, wts: u64, slots: usize, members: u64, items: u64, counts: u64, tile: usize) !bool {
++    pub fn routerTopkPlan(t: Tri, x: u64, w: u64, out: u64, x_stride: usize, rows: usize, pick: u64, wts: u64, slots: usize, members: u64, items: u64, counts: u64, tile: usize, ep_first: usize, ep_count: usize) !bool {
+         const g = t.glue("_router") orelse return false;
+         if (t.glue("_topk_rows") == null) return false;
+-        return g.routerTopkPlan(t.s, x, w, out, x_stride, rows, pick, wts, slots, members, items, counts, tile);
++        return g.routerTopkPlan(t.s, x, w, out, x_stride, rows, pick, wts, slots, members, items, counts, tile, ep_first, ep_count);
+     }
+ 
+     /// moe.router over `rows` rows at the one-row tiles (BM 16, BLOCK_E 32, BK 256), each row keeping its own bits.
+diff --git a/zig/src/families/flashnext/cuda_mixed_experts.zig b/zig/src/families/flashnext/cuda_mixed_experts.zig
+index 3da6d6801..0bd16ced9 100644
+--- a/zig/src/families/flashnext/cuda_mixed_experts.zig
++++ b/zig/src/families/flashnext/cuda_mixed_experts.zig
+@@ -16,6 +16,7 @@ pub const Owned = struct {
+     rank: usize,
+     world: usize,
+     split_shared: bool = false,
++    split_fast: bool = false,
+     /// The shared expert's intermediate width: its gate_proj's rows (cuda_widths.zig's supported shared widths).
+     shared_width: usize = wt.moe_w,
+ 
+@@ -42,15 +43,24 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
+         std.log.err("flashnext: {s} has {d} rows; the supported shared expert widths are 640 and 1280", .{ gate, width });
+         return error.UnexpectedTensor;
+     }
++    const tp_fast = split and @import("cuda_dense_split.zig").tpFast();
++    const q8 = @import("cuda_dense_q8.zig");
+     // The shared branch participates exactly once in the sum across ranks.
+     if (rank == 0 or split) {
+         for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |name, i| {
+             const n = if (i == 2) wt.dims else width;
+             const k = if (i == 2) width else wt.dims;
+             const key = try std.fmt.bufPrint(&buf, "{s}.shared_expert.{s}", .{ prefix, name });
+-            shared[i] = if (split) try projections.loadCut(a, d, store, key, n, k, try routed.Cut.init(n, world, rank), .rows) else if (@import("cuda_dense_q8.zig").level() >= 3) try @import("cuda_dense_q8.zig").force(a, d, store, key, &.{""}, n, k) else try projections.load(a, d, store, key, n, k);
++            if (split) {
++                const axis: projections.Axis = if (tp_fast and i == 2) .cols else .rows;
++                const cut_dim = if (axis == .cols) k else n;
++                const c = try routed.Cut.init(cut_dim, world, rank);
++                shared[i] = if (q8.level() >= 3) try q8.cut(a, d, store, key, n, k, c, axis) else try projections.loadCut(a, d, store, key, n, k, c, axis);
++            } else {
++                shared[i] = if (q8.level() >= 3) try q8.force(a, d, store, key, &.{""}, n, k) else try projections.load(a, d, store, key, n, k);
++            }
+             if (shared[i].native == null) return error.UnsupportedQuantization;
+         }
+     }
+-    return .{ .experts = e, .shared = shared, .rank = rank, .world = world, .split_shared = split, .shared_width = width };
++    return .{ .experts = e, .shared = shared, .rank = rank, .world = world, .split_shared = split, .split_fast = tp_fast, .shared_width = width };
+ }
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index e1d843e49..9b450cd0c 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -56,7 +56,7 @@ pub fn runPlanned(self: anytype, native: *const mixed.Owned, n: usize, pairs: us
+     // the rank's experts and one skip id past them (the shared slot at world 1; every other rank's pick at --tp)
+     const e = owned.count + 1;
+     const skip: i32 = @intCast(owned.count);
+-    const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
++    const picks = if (native.world == 1 or (planned and owned.format == .nvfp4 and nvfp4_tile.size(self.k, n) == 16)) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
+     const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
+     if (zs.clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+     const side = try shared.fork(self, native, n);
+@@ -73,9 +73,21 @@ pub fn runPlanned(self: anytype, native: *const mixed.Owned, n: usize, pairs: us
+         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
+         else => return error.UnsupportedQuantization,
+     }
+-    if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
++    if (side != null or native.split_fast) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
+     if (native.world != 1) {
+         const collective = self.m.collective orelse return error.TensorParallelUnavailable;
++        if (native.split_fast) {
++            if (@import("cuda_dense_split.zig").tpBf16() and n >= 32) {
++                try @import("cuda_batch_moe.zig").sumSlotsBf16(self, 0, n, s.rank_output);
++                try collective.sumBf16(self.stream, s.rank_output, n * dims);
++                try @import("cuda_batch_ops.zig").bf16ToF32(self.k, self.stream, s.rank_output, s.moe_f32, n * dims);
++            } else {
++                try @import("cuda_batch_moe.zig").sumSlots(self, 0, n);
++                try collective.sum(self.stream, s.moe_f32, n * dims);
++            }
++            self.pending_f32 = true;
++            return;
++        }
+         if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+         try collective.sum(self.stream, s.y, pairs * dims);
+     }
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index 638b772be..098c24ccd 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -279,17 +279,27 @@ pub const Draft = struct {
+         d.aim();
+     }
+ 
++    /// Device bytes `initInHeads` takes from a run at model heads `h`: every buffer but the head's cache.
++    pub fn runBytesHeads(draft_n: usize, rows: usize, h: Heads) usize {
++        return bytes(0, draft_n, rows, h) + (7 + linear_n) * 256;
++    }
++
+     /// Device bytes `initIn` takes from a run: every buffer but the head's cache, each on a 256-byte boundary.
+     pub fn runBytes(draft_n: usize, rows: usize) usize {
+-        return bytes(0, draft_n, rows, pool_heads) + (7 + linear_n) * 256;
++        return runBytesHeads(draft_n, rows, pool_heads);
+     }
+ 
+-    /// A pool lane's model heads: the pages hold the whole layer (one rank; cuda_lanes_load.zig refuses pages at --tp).
++    /// Default pool lane model heads (one rank); TP=2 passes `e.heads` (.half) via initInHeads.
+     const pool_heads: Heads = .full;
+ 
+-    /// A pool lane's head: its cache on `paged`'s pages after the model's layers, its buffers from `base`'s run.
++    /// A pool lane's head at `.full`: its cache on `paged`'s pages after the model's layers, its buffers from `base`'s run.
+     pub fn initIn(gpa: std.mem.Allocator, driver: *cuda.Driver, cap: usize, draft_n: usize, rows: usize, paged: *const pages.Paged, base: u64, len: usize) !Draft {
+-        if (len < runBytes(draft_n, rows)) return error.FlashNextRunTooShort;
++        return initInHeads(gpa, driver, cap, draft_n, rows, pool_heads, paged, base, len);
++    }
++
++    /// A pool lane's head at model heads `h`: its cache on `paged`'s pages after the model's layers, its buffers from `base`'s run.
++    pub fn initInHeads(gpa: std.mem.Allocator, driver: *cuda.Driver, cap: usize, draft_n: usize, rows: usize, h: Heads, paged: *const pages.Paged, base: u64, len: usize) !Draft {
++        if (len < runBytesHeads(draft_n, rows, h)) return error.FlashNextRunTooShort;
+         var at = base;
+         const Carve = struct {
+             fn take(d: *const cuda.Driver, p: *u64, n: usize) cuda.DeviceBuffer {
+@@ -302,7 +312,7 @@ pub const Draft = struct {
+             }
+         };
+         const head = wt.attn_n;
+-        const l: Layout = .of(pool_heads);
++        const l: Layout = .of(h);
+         var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .gpa = gpa, .cap = cap, .rows_cap = @max(rows, l.rows), .kc = Carve.page(driver, paged.at(head, .key)), .vc = Carve.page(driver, paged.at(head, .value)), .ikc = Carve.page(driver, paged.at(head, .index)), .pooled = Carve.page(driver, paged.at(head, .pooled)), .pg = paged.pg(), .pooled_lane = true, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = l };
+         d.streams = Carve.take(driver, &at, d.rows_cap * wide * 2);
+         d.out = Carve.take(driver, &at, wide * 2);
+diff --git a/zig/src/families/flashnext/cuda_mxfp8_tc.zig b/zig/src/families/flashnext/cuda_mxfp8_tc.zig
+index 7d73f0a1c..9bb6df802 100644
+--- a/zig/src/families/flashnext/cuda_mxfp8_tc.zig
++++ b/zig/src/families/flashnext/cuda_mxfp8_tc.zig
+@@ -73,7 +73,7 @@ pub const Tc = struct {
+ 
+     pub fn mPadFor(m: usize, ldx: usize, w: cuda.qmmf.Weight) ?usize {
+         if (w.mode != .mxfp8 or m < 64 or ldx != w.k or w.k % 64 != 0 or w.npad % 64 != 0) return null;
+-        const use_128 = (m >= 128 and w.npad % 128 == 0 and w.n >= 512);
++        const use_128 = (m >= 128 and w.npad % 64 == 0 and w.n >= 512);
+         const bm: usize = if (use_128) 128 else 64;
+         const m_pad = (m + bm - 1) / bm * bm;
+         if (m_pad * w.k > max_elems) return null;
+@@ -81,7 +81,7 @@ pub const Tc = struct {
+     }
+ 
+     fn launchGemm(tc: *const Tc, s: cuda.Stream, m: usize, w: cuda.qmmf.Weight, y: u64, out: cuda.qmmf.Out) !void {
+-        const use_128 = (m >= 128 and w.npad % 128 == 0 and w.n >= 512);
++        const use_128 = (m >= 128 and w.npad % 64 == 0 and w.n >= 512);
+         const bm: usize = if (use_128) 128 else 64;
+         const bn: usize = if (use_128) 128 else 64;
+         const m_pad = (m + bm - 1) / bm * bm;
+diff --git a/zig/src/families/flashnext/cuda_pages.zig b/zig/src/families/flashnext/cuda_pages.zig
+index c80dd2706..0432de92e 100644
+--- a/zig/src/families/flashnext/cuda_pages.zig
++++ b/zig/src/families/flashnext/cuda_pages.zig
+@@ -19,6 +19,13 @@ pub fn rowBytes(part: Part) usize {
+     };
+ }
+ 
++pub fn rowBytesFor(part: Part, h: @import("cuda_heads.zig").Heads) usize {
++    return switch (part) {
++        .key, .value => h.kvRow(),
++        .index, .pooled => index_row,
++    };
++}
++
+ /// Rows of `part` a page of `tokens` positions holds.
+ pub fn rows(part: Part, tokens: usize) usize {
+     return if (part == .pooled) tokens / ratio else tokens;
+diff --git a/zig/src/families/flashnext/cuda_prompt_load.zig b/zig/src/families/flashnext/cuda_prompt_load.zig
+index 5a585e745..c84bf9cba 100644
+--- a/zig/src/families/flashnext/cuda_prompt_load.zig
++++ b/zig/src/families/flashnext/cuda_prompt_load.zig
+@@ -279,7 +279,9 @@ pub fn loadLayerAt(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, base: []const u8, linear: bool, with_ple: bool, world: usize, rank: usize, pocket: ?*Pocket) !Layer {
+     // decided before any view is held: deciding maps layer 0's shard; the split halves the heads and cuts the outs
+     const heads = try dense_split.heads(store, world);
+-    const cut: ?Cut = if (!heads.eql(.full)) try Cut.init(dims, world, rank) else null;
++    const tp_fast = dense_split.tpFast();
++    const out_axis: projections.Axis = if (tp_fast) .cols else .rows;
++    const cut: ?Cut = if (!heads.eql(.full)) try Cut.init(if (tp_fast) gdn.value_dim else dims, world, rank) else null;
+     // the rank's place among the heads' holders: 0 when one rank holds them all
+     const at: usize = if (cut != null) rank else 0;
+     var buf: [200]u8 = undefined;
+@@ -355,10 +357,10 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+         const lp = pre_buf[0..pre.len];
+         if (cut != null) {
+             const st = try heads_cut.delta(heads, at);
+-            proj_q = try projections.loadStitchedCut(gpa, driver, store, lp, &heads_cut.delta_parts, &st.ranges, st.n, dims, st.sk);
++            proj_q = try q8.stitchedCut(gpa, driver, store, lp, &heads_cut.delta_parts, &st.ranges, st.n, dims, st.sk);
+         } else proj_q = try q8.stitched(gpa, driver, store, lp, &heads_cut.delta_parts, gdn.proj_width, dims);
+         const out_name = try std.fmt.bufPrint(&buf, "{s}.out_proj", .{lp});
+-        out_q = if (cut) |c| try projections.loadCut(gpa, driver, store, out_name, dims, gdn.value_dim, c, .rows) else try q8.single(gpa, driver, store, out_name, dims, gdn.value_dim);
++        out_q = if (cut) |c| try q8.cut(gpa, driver, store, out_name, dims, gdn.value_dim, c, out_axis) else try q8.single(gpa, driver, store, out_name, dims, gdn.value_dim);
+         const conv = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.conv1d.weight", .{lp}));
+         if (conv.bytes.len != gdn.conv_dim * gdn.taps * 2) return error.UnexpectedTensor;
+         if (cut != null) {
+@@ -383,10 +385,10 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+         const ap = pre_buf[0..pre.len];
+         if (cut != null) {
+             const st = try heads_cut.attention(heads, at);
+-            proj_q = try projections.loadStitchedCut(gpa, driver, store, ap, &heads_cut.attention_parts, &st.ranges, st.n, dims, st.sk);
++            proj_q = try q8.stitchedCut(gpa, driver, store, ap, &heads_cut.attention_parts, &st.ranges, st.n, dims, st.sk);
+         } else proj_q = try q8.stitched(gpa, driver, store, ap, &heads_cut.attention_parts, proj_n, dims);
+         const out_name = try std.fmt.bufPrint(&buf, "{s}.o_proj", .{ap});
+-        out_q = if (cut) |c| try projections.loadCut(gpa, driver, store, out_name, dims, out_k, c, .rows) else try q8.single(gpa, driver, store, out_name, dims, out_k);
++        out_q = if (cut) |c| try q8.cut(gpa, driver, store, out_name, dims, out_k, c, out_axis) else try q8.single(gpa, driver, store, out_name, dims, out_k);
+         const qn = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.q_norm.weight", .{ap})));
+         defer gpa.free(qn);
+         const kn = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.k_norm.weight", .{ap})));
+diff --git a/zig/src/families/flashnext/cuda_rank_engine.zig b/zig/src/families/flashnext/cuda_rank_engine.zig
+index f59202d4a..3dc113889 100644
+--- a/zig/src/families/flashnext/cuda_rank_engine.zig
++++ b/zig/src/families/flashnext/cuda_rank_engine.zig
+@@ -185,27 +185,34 @@ pub const Session = struct {
+         if (h.flags != 0) return error.RemoteRank;
+     }
+ 
+-    pub fn create(s: *Session, cap: usize) !prompt.Seq {
+-        var q = try s.engine.newSeq(cap);
+-        errdefer q.deinit(s.gpa);
++    pub fn registerSeq(s: *Session, q: *prompt.Seq, cap: usize) !void {
+         const id = s.next_object;
+         s.next_object = std.math.add(u64, id, 1) catch return error.BadRankFrame;
+         const h = try s.command(.{ .kind = .create, .object = id, .arg = cap }, &.{});
+         try s.ack(h);
+         q.rank_id = id;
++    }
++
++    pub fn create(s: *Session, cap: usize) !prompt.Seq {
++        var q = try s.engine.newSeq(cap);
++        errdefer q.deinit(s.gpa);
++        try s.registerSeq(&q, cap);
+         return q;
+     }
+ 
+-    pub fn drop(s: *Session, q: *prompt.Seq) void {
++    pub fn dropRemote(s: *Session, rank_id: u64) void {
+         s.engine.round_graph.clear();
+-        if (!s.stopped) {
+-            const h = s.command(.{ .kind = .drop_seq, .object = q.rank_id }, &.{}) catch {
++        if (!s.stopped and rank_id != 0) {
++            const h = s.command(.{ .kind = .drop_seq, .object = rank_id }, &.{}) catch {
+                 s.poison();
+-                q.deinit(s.gpa);
+                 return;
+             };
+             s.ack(h) catch s.poison();
+         }
++    }
++
++    pub fn drop(s: *Session, q: *prompt.Seq) void {
++        s.dropRemote(q.rank_id);
+         q.deinit(s.gpa);
+     }
+ 
+@@ -221,6 +228,10 @@ pub const Session = struct {
+     }
+ 
+     pub fn round(s: *Session, comptime Tri: type, tri: Tri, seqs: []const *prompt.Seq, ids: []const u32, out: u64) !void {
++        return s.roundTo(Tri, tri, seqs, ids, out, true);
++    }
++
++    pub fn roundTo(s: *Session, comptime Tri: type, tri: Tri, seqs: []const *prompt.Seq, ids: []const u32, out: u64, host: bool) !void {
+         if (seqs.len == 0 or seqs.len != ids.len or seqs.len > 32) return error.UnsupportedRankOperation;
+         try tokenIds(ids);
+         var raw: [32 * 12]u8 = undefined;
+@@ -233,7 +244,7 @@ pub const Session = struct {
+         const bytes = raw[0 .. seqs.len * 12];
+         const h = try s.command(.{ .kind = .round, .bytes = @intCast(bytes.len) }, bytes);
+         errdefer s.poison();
+-        try s.engine.round(Tri, tri, seqs, ids, out);
++        try s.engine.roundTo(Tri, tri, seqs, ids, out, host);
+         try s.ack(h);
+     }
+ 
+@@ -359,7 +370,7 @@ pub const Session = struct {
+                     ids[i] = std.mem.readInt(u32, payload[i * 12 + 8 ..][0..4], .little);
+                     if (seqs[i].fed >= seqs[i].cap) return error.UnexpectedTensor;
+                 }
+-                try s.engine.round(Tri, tri, seqs[0..n], ids[0..n], logits);
++                try s.engine.roundTo(Tri, tri, seqs[0..n], ids[0..n], logits, false);
+             },
+             .verify => {
+                 if (!s.drafting) return error.UnsupportedRankOperation;
+diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
+index 63ec6b764..01acc628d 100644
+--- a/zig/src/families/flashnext/cuda_snap.zig
++++ b/zig/src/families/flashnext/cuda_snap.zig
+@@ -110,7 +110,7 @@ fn parts(seq: *prompt.Seq, d: ?*Draft, at: usize, out: *[max_parts]W.Part, of: *
+             const head = pi >= 7 and d != null and d.?.pg.pt != 0;
+             if ((pi >= 2 and pi < 6) or head) if (seq.paged) |*pg| {
+                 const part: pages.Part = @fromBackingInt(@intCast(if (head) pi - 7 else pi - 2));
+-                const row = pages.rowBytes(part);
++                const row = if (head) pages.rowBytes(part) else pages.rowBytesFor(part, seq.heads);
+                 if (row != p.row) return error.SnapShape;
+                 const span = pages.rows(part, pg.tokens) * row;
+                 const live = pg.at(if (head) wt.attn_n else layer, part);
+diff --git a/zig/src/families/flashnext/cuda_split_lane.zig b/zig/src/families/flashnext/cuda_split_lane.zig
+index 72b35fd3f..faf924bac 100644
+--- a/zig/src/families/flashnext/cuda_split_lane.zig
++++ b/zig/src/families/flashnext/cuda_split_lane.zig
+@@ -6,17 +6,47 @@ const Layer = @import("cuda_prompt_load.zig").Layer;
+ const dims = wt.dims;
+ const out_sk = wt.out_sk;
+ 
+-/// Write full FP32 output rows into part without adding partial products across ranks.
++/// Write full FP32 output rows into part without adding partial products across ranks (or via 1 AllReduce when column-cut).
+ pub fn out(self: anytype, x: u64, xs: u64, lw: *const Layer) !usize {
++    return outPreQuant(self, x, xs, lw, false);
++}
++
++pub fn outPreQuant(self: anytype, x: u64, xs: u64, lw: *const Layer, prequant: bool) !usize {
+     const s = self.s;
+     const n = self.rows;
+-    const cut = lw.dense_cut orelse return self.lane(x, xs, lw.out, s.dummy, s.part, n, out_sk);
++    const cut = lw.dense_cut orelse {
++        if (prequant) {
++            try self.k.mxfp8_tc.?.runPreQuant(self.stream, n, lw.out.native.?, s.part, .f32);
++            return 1;
++        }
++        return self.lane(x, xs, lw.out, s.dummy, s.part, n, out_sk);
++    };
+     const native = lw.out.native orelse return error.UnexpectedTensor;
+     const c = self.m.collective orelse return error.TensorParallelUnavailable;
+-    if (n == 0 or n > s.cap or !lw.heads.eql(.half) or cut.width() != dims / 2 or
+-        cut.from != c.rank * (dims / 2) or native.n != dims / 2 or native.k != wt.out_k or
+-        native.sk != @import("cuda").qmmf.splitK(dims, wt.out_k)) return error.UnexpectedTensor;
+     const width = lw.heads.valueDim();
++    if (n == 0 or n > s.cap or !lw.heads.eql(.half)) return error.UnexpectedTensor;
++    // Fast TP=2 path (TF_FLASHNEXT_TP_FAST=1): column-cut [dims, width] + 1 AllReduce (BF16 for n >= 32, FP32 for n < 32).
++    if (native.n == dims and native.k == width and cut.width() == width and cut.from == c.rank * width) {
++        if (@import("cuda_dense_split.zig").tpBf16() and n >= 32) {
++            if (prequant) {
++                try self.k.mxfp8_tc.?.runPreQuant(self.stream, n, native, s.rank_output, .bf16);
++            } else {
++                try self.k.nativeMatmul(self.stream, x, width, n, native, s.rank_output, s.native_part, .bf16);
++            }
++            try c.sumBf16(self.stream, s.rank_output, n * dims);
++            try ops.bf16ToF32(self.k, self.stream, s.rank_output, s.part, n * dims);
++        } else {
++            if (prequant) {
++                try self.k.mxfp8_tc.?.runPreQuant(self.stream, n, native, s.part, .f32);
++            } else {
++                try self.k.nativeMatmul(self.stream, x, width, n, native, s.part, s.native_part, .f32);
++            }
++            try c.sum(self.stream, s.part, n * dims);
++        }
++        return 1;
++    }
++    if (cut.width() != dims / 2 or cut.from != c.rank * (dims / 2) or native.n != dims / 2 or native.k != wt.out_k or
++        native.sk != @import("cuda").qmmf.splitK(dims, wt.out_k)) return error.UnexpectedTensor;
+     try c.gather(self.stream, x, s.rank_gather, n * width);
+     // one row: the ranks' gathered blocks [2, 1, width] are already the row [1, 2 * width], their outputs part's row
+     const one = n == 1;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index d6fdc4b2b..93a4e0e1a 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -303,6 +303,8 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_ROUTER_FAST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_MOE_PDL", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_HEAD2_COMPACT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_TP_FAST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_TP_BF16", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_HEAD2_KEEP", .scope = .flashnext, .kind = .size, .min = 64, .max = 4096, .multiple = 64, .forms = "a multiple of 64 from 64 to 4096 (default 1024)" },
+     .{ .name = "TF_FLASHNEXT_HC_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+-- 
+2.43.0
+

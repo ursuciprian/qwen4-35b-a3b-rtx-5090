@@ -1,0 +1,992 @@
+From 2135bbf43d2a9759df796b79d9fa60923887eac1 Mon Sep 17 00:00:00 2001
+From: Ciprian Ursu <ursuciprian@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:28:10 +0200
+Subject: [PATCH] carbon-v4: dual-rail RoCEv2 RDMA collectives, fused BF16 HC
+ writeback, and batched keep_many
+
+---
+ zig/kernels/cuda/flashnext_hc.cu              | 23 ++++++++
+ zig/kernels/cuda/roce_gather.cu               | 54 ++++++++++++++---
+ zig/src/cuda/roce.zig                         | 20 ++++++-
+ zig/src/cuda/roce_launch.zig                  | 10 ++++
+ zig/src/families/flashnext/cuda_batch.zig     | 27 ++++++++-
+ zig/src/families/flashnext/cuda_batch_hc.zig  | 29 ++++++++-
+ .../families/flashnext/cuda_batch_head.zig    | 11 +++-
+ zig/src/families/flashnext/cuda_batch_moe.zig |  6 +-
+ .../families/flashnext/cuda_collective.zig    | 59 ++++++++++++++++++-
+ .../families/flashnext/cuda_dense_split.zig   |  2 +-
+ zig/src/families/flashnext/cuda_glue.zig      | 23 ++++++++
+ zig/src/families/flashnext/cuda_lanes.zig     | 22 +++++++
+ .../families/flashnext/cuda_lanes_draft.zig   | 34 ++++++++++-
+ .../flashnext/cuda_lanes_restore_test.zig     |  2 +
+ .../flashnext/cuda_moe_exchange_test.zig      |  1 +
+ .../families/flashnext/cuda_moe_native.zig    |  8 ++-
+ zig/src/families/flashnext/cuda_mtp_ops.zig   | 10 +++-
+ zig/src/families/flashnext/cuda_mtp_roll.zig  |  5 ++
+ .../families/flashnext/cuda_rank_engine.zig   | 33 +++++++++++
+ .../flashnext/cuda_rank_media_test.zig        |  1 +
+ .../flashnext/cuda_rank_start_test.zig        |  1 +
+ zig/src/families/flashnext/cuda_rank_wire.zig |  2 +-
+ .../families/flashnext/cuda_split_lane.zig    |  7 ++-
+ .../flashnext/cuda_split_lane_test.zig        |  1 +
+ 24 files changed, 361 insertions(+), 30 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index 994a1c28c..f6866a65c 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -71,6 +71,8 @@ __device__ __forceinline__ void hc_writeback(const __nv_bfloat16* H, __nv_bfloat
+         float acc = BR[static_cast<long long>(r) * D + d];
+         for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
+         branch = rbf(acc);
++    } else if constexpr (MODE == 5) {
++        branch = bf(reinterpret_cast<const __nv_bfloat16*>(BR)[static_cast<long long>(r) * D + d]);
+     } else if constexpr (MODE == 2) {
+         float acc = 0.0f;
+         for (int k = 0; k <= TOPK; ++k) {
+@@ -114,6 +116,12 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_slices(const _
+     hc_writeback<4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, RS, D, S, 0, 1, WORLD);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_bf16(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
++                                                                       const __nv_bfloat16* BR, const __nv_bfloat16* INJ,
++                                                                       int D, int S) {
++    hc_writeback<5>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, 0, D, S, 0, 1, 1);
++}
++
+ // hc_writeback<MODE> then fn_hc_normalize in one block a row, slices summed and added in their order: the same bits.
+ template <int MODE, int NC, int S>
+ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
+@@ -134,6 +142,8 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
+             float acc = BR[static_cast<long long>(r) * D + d];
+             for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
+             branch = rbf(acc);
++        } else if constexpr (MODE == 5) {
++            branch = bf(reinterpret_cast<const __nv_bfloat16*>(BR)[static_cast<long long>(r) * D + d]);
+         } else if constexpr (MODE == 2) {
+             float acc = 0.0f;
+             for (int k = 0; k <= TOPK; ++k) {
+@@ -197,6 +207,11 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices(co
+     hc_writeback_norm<4, TF_FLASHNEXT_NC, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_bf16(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* BR,
++    const __nv_bfloat16* INJ, const float* SCALE, __nv_bfloat16* NORM, float eps) {
++    hc_writeback_norm<5, TF_FLASHNEXT_NC, 4>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1);
++}
++
+ #include <cuda_fp8.h>
+ 
+ // Fused writeback + normalize + warp-level MXFP8 (AQ, AS) emission for M_pad-aligned prefill/wide verify.
+@@ -234,6 +249,8 @@ __device__ __forceinline__ void hc_writeback_norm_q8(const __nv_bfloat16* H, __n
+             float acc = BR[static_cast<long long>(r) * D + d];
+             for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
+             branch = rbf(acc);
++        } else if constexpr (MODE == 5) {
++            branch = bf(reinterpret_cast<const __nv_bfloat16*>(BR)[static_cast<long long>(r) * D + d]);
+         } else if constexpr (MODE == 2) {
+             float acc = 0.0f;
+             for (int k = 0; k <= TOPK; ++k) {
+@@ -311,6 +328,12 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices_q8
+     hc_writeback_norm_q8<4, TF_FLASHNEXT_NC, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD, AQ, AS, M);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_bf16_q8(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* BR,
++    const __nv_bfloat16* INJ, const float* SCALE, __nv_bfloat16* NORM, float eps,
++    uint8_t* AQ, uint8_t* AS, int M) {
++    hc_writeback_norm_q8<5, TF_FLASHNEXT_NC, 4>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, AQ, AS, M);
++}
++
+ // qmm._qmm_hcdown, block (16 rows, 64 columns, K slice): the slice's normed rows times the down rows, fp32 to PART.
+ extern "C" __global__ void __launch_bounds__(128) fn_hc_down(const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+                                                              const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ NORMED,
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index 054c20f29..5ab15b730 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -47,10 +47,10 @@ __device__ __forceinline__ void fence_gpu() { asm volatile("fence.sc.gpu;" ::: "
+ 
+ }  // namespace
+ 
+-// in: this rank's shard (16-byte packs); out: every rank's in rank order; recv and flags: by peer number.
+-template<bool POST>
++// MODE 0: all-gather, 1: TP2 gather+post, 2: TP2 in-place BF16 rank-ordered sum, 3: TP2 in-place FP32 rank-ordered sum.
++template<int MODE>
+ __device__ __forceinline__ void gather_body(
+-    const uint4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
++    const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
+     uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world, const __nv_bfloat16* x, __nv_bfloat16* xout, const float* post, const float* comb, int d, int hc) {
+     const int tid = threadIdx.x;
+     const int peers = world - 1;
+@@ -88,7 +88,7 @@ __device__ __forceinline__ void gather_body(
+     }
+     __syncthreads();
+     if (ld_relaxed_gpu(counters + K_POISON) == 0u) {  // 4. every shard in rank order: this one from in, each peer's from its slot
+-        if constexpr (!POST) {
++        if constexpr (MODE == 0) {
+             uint4* own_out = out + (long long)rank * packs;
+             for (int i = at; i < packs; i += stride) {
+                 own_out[i] = in[i];
+@@ -98,7 +98,7 @@ __device__ __forceinline__ void gather_body(
+                     (out + (long long)r * packs)[i] = ld_relaxed_sys4(theirs + i);
+                 }
+             }
+-        } else {
++        } else if constexpr (MODE == 1) {
+             const uint4* peer = reinterpret_cast<const uint4*>(recv + (long long)slot * slot_bytes);
+             for (int i = at * 8; i < packs * 4; i += stride * 8) {
+                 float own[8], other[8], branch[8];
+@@ -118,6 +118,32 @@ __device__ __forceinline__ void gather_body(
+                     glm_glue::st8(xout + i, value);
+                 }
+             }
++        } else if constexpr (MODE == 2) {
++            const uint4* peer = reinterpret_cast<const uint4*>(recv + (long long)slot * slot_bytes);
++            for (int i = at; i < packs; i += stride) {
++                const uint4 a = in[i];
++                const uint4 b = ld_relaxed_sys4(peer + i);
++                auto add2 = [rank](uint32_t ua, uint32_t ub) -> uint32_t {
++                    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ua));
++                    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ub));
++                    const float s0 = rank == 0 ? __fadd_rn(fa.x, fb.x) : __fadd_rn(fb.x, fa.x);
++                    const float s1 = rank == 0 ? __fadd_rn(fa.y, fb.y) : __fadd_rn(fb.y, fa.y);
++                    const __nv_bfloat162 r = __floats2bfloat162_rn(s0, s1);
++                    return *reinterpret_cast<const uint32_t*>(&r);
++                };
++                out[i] = make_uint4(add2(a.x, b.x), add2(a.y, b.y), add2(a.z, b.z), add2(a.w, b.w));
++            }
++        } else {
++            const uint4* peer = reinterpret_cast<const uint4*>(recv + (long long)slot * slot_bytes);
++            for (int i = at; i < packs; i += stride) {
++                const uint4 a = in[i];
++                const uint4 b = ld_relaxed_sys4(peer + i);
++                auto addf = [rank](uint32_t ua, uint32_t ub) -> uint32_t {
++                    const float fa = __uint_as_float(ua), fb = __uint_as_float(ub);
++                    return __float_as_uint(rank == 0 ? __fadd_rn(fa, fb) : __fadd_rn(fb, fa));
++                };
++                out[i] = make_uint4(addf(a.x, b.x), addf(a.y, b.y), addf(a.z, b.z), addf(a.w, b.w));
++            }
+         }
+     }
+     fence_gpu();  // 5. the epoch, by the last block to finish
+@@ -131,7 +157,7 @@ __device__ __forceinline__ void gather_body(
+ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+     const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
+     uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
+-    gather_body<false>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, nullptr, nullptr, nullptr, nullptr, 0, 0);
++    gather_body<0>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, nullptr, nullptr, nullptr, nullptr, 0, 0);
+ }
+ 
+ // TP2 decode: identical rank sum and post arithmetic after the same stripe flags, without gathered copies.
+@@ -139,5 +165,19 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather_post(
+     const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
+     uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world,
+     const __nv_bfloat16* x, __nv_bfloat16* xout, const float* post, const float* comb, int d, int hc) {
+-    gather_body<true>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, x, xout, post, comb, d, hc);
++    gather_body<1>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, x, xout, post, comb, d, hc);
++}
++
++// TP2 in-place BF16 rank-ordered AllReduce (CUDA-Graph capturable).
++extern "C" __global__ void __launch_bounds__(512) roce_sum_bf16(
++    const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
++    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
++    gather_body<2>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, nullptr, nullptr, nullptr, nullptr, 0, 0);
++}
++
++// TP2 in-place FP32 rank-ordered AllReduce (CUDA-Graph capturable).
++extern "C" __global__ void __launch_bounds__(512) roce_sum_f32(
++    const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
++    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
++    gather_body<3>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, nullptr, nullptr, nullptr, nullptr, 0, 0);
+ }
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 0f28315ec..3ed670791 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -47,7 +47,7 @@ pub fn wanted(world: usize) bool {
+ }
+ 
+ /// Every rank's `mine` in rank order: the values cross the group's communicator (an NCCL all-gather).
+-fn exchange(comptime T: type, group: *const tp_group.Group, d: *const Driver, s: Stream, mine: T, all: *[max_world]T) ![]T {
++fn exchange(comptime T: type, group: anytype, d: *const Driver, s: Stream, mine: T, all: *[max_world]T) ![]T {
+     const out = all[0..group.world];
+     try group.gather(T, d, s, mine, out);
+     return out;
+@@ -96,6 +96,8 @@ pub const Gather = struct {
+     module: Module,
+     f: Function,
+     post_fn: ?Function = null,
++    sum_bf16_fn: ?Function = null,
++    sum_f32_fn: ?Function = null,
+     max_bytes: usize,
+     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
+     peer_rkey: [max_peers][verbs.max_hcas]u32 = @splat(@splat(0)), // by peerIndex, then stripe
+@@ -109,6 +111,10 @@ pub const Gather = struct {
+ 
+     /// Every rank's exchange, or null on every rank (a rank with no RDMA path to a peer fails the probe).
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, group: *const tp_group.Group, s: Stream, want: bool, max_bytes: usize) !?*Gather {
++        return initAny(gpa, io, d, group, s, want, max_bytes);
++    }
++
++    pub fn initAny(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, group: anytype, s: Stream, want: bool, max_bytes: usize) !?*Gather {
+         if (group.world < 2) return error.PeerRefused;
+         if (group.world > max_world) {
+             std.log.err("RoCE all-gather: {d} ranks; this path carries at most {d}", .{ group.world, max_world });
+@@ -216,6 +222,8 @@ pub const Gather = struct {
+         errdefer g.module.unload();
+         g.f = try g.module.function("roce_gather");
+         g.post_fn = g.module.function("roce_gather_post") catch null;
++        g.sum_bf16_fn = g.module.function("roce_sum_bf16") catch null;
++        g.sum_f32_fn = g.module.function("roce_sum_f32") catch null;
+         errdefer g.closeHcas();
+         for (0..g.n_hca) |h| try g.openHca(io, gpa, h, names[h][0..lens[h]]);
+     }
+@@ -483,6 +491,16 @@ pub const Gather = struct {
+         return @import("roce_launch.zig").gather(g, stream, send, recv, bytes, null);
+     }
+ 
++    /// TP2 in-place BF16 rank-ordered AllReduce over direct RoCEv2 RDMA writes (CUDA-Graph capturable).
++    pub fn sumBf16(g: *Gather, stream: abi.Stream, buf: abi.DevicePtr, bytes: usize) !void {
++        return @import("roce_launch.zig").sum(g, stream, buf, bytes, true);
++    }
++
++    /// TP2 in-place FP32 rank-ordered AllReduce over direct RoCEv2 RDMA writes (CUDA-Graph capturable).
++    pub fn sumF32(g: *Gather, stream: abi.Stream, buf: abi.DevicePtr, bytes: usize) !void {
++        return @import("roce_launch.zig").sum(g, stream, buf, bytes, false);
++    }
++
+     /// TP2's rank fold and residual/HC post after the stripe flags; false keeps the ordinary gather and post.
+     pub fn gatherPost(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, p: @import("roce_launch.zig").Post) !bool {
+         if (g.post_fn == null or g.world != 2) return false;
+diff --git a/zig/src/cuda/roce_launch.zig b/zig/src/cuda/roce_launch.zig
+index 2aed867b6..ee08eaf4f 100644
+--- a/zig/src/cuda/roce_launch.zig
++++ b/zig/src/cuda/roce_launch.zig
+@@ -47,3 +47,13 @@ pub fn gather(g: *Gather, stream: abi.Stream, send: u64, recv: u64, bytes: usize
+     try launch.launch(if (post != null) g.post_fn.? else g.f, .{ .grid = .{ .x = s.grid }, .block = .{ .x = 512 } }, .{ .handle = stream, .d = g.d }, &a);
+     g.gathers += 1;
+ }
++
++pub fn sum(g: *Gather, stream: abi.Stream, buf: u64, bytes: usize, bf16: bool) !void {
++    if (buf % 16 != 0) return error.Misaligned;
++    const f = (if (bf16) g.sum_bf16_fn else g.sum_f32_fn) orelse return error.MissingSymbol;
++    const s = shape(bytes);
++    var a: launch.Args = .{};
++    arguments(g, &a, buf, buf, bytes, s);
++    try launch.launch(f, .{ .grid = .{ .x = s.grid }, .block = .{ .x = 512 } }, .{ .handle = stream, .d = g.d }, &a);
++    g.gathers += 1;
++}
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 75b269557..9f7192138 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -114,6 +114,10 @@ pub fn Pass(comptime Tri: type) type {
+         prepared: bool = false,
+         /// The pending write-back's branch sits in fp32 in moe_f32 (something added to it, or it is kept).
+         pending_f32: bool = false,
++        /// The pending write-back's branch sits in bf16 in rank_output (TP=2 BF16 AllReduce/ReduceScatter).
++        pending_bf16: bool = false,
++        /// This layer's out projection wrote its summed bf16 branch in rank_output (no bf16->f32 unpack).
++        out_bf16: bool = false,
+         /// This layer's out projection leaves part's other slices alone; its writeback adds the zero slice once.
+         zero_slices: bool = false,
+         /// stageWindow queued the pass's uploads (ids, positions, n-gram rows): it launches kernels alone (graphs).
+@@ -170,6 +174,11 @@ pub fn Pass(comptime Tri: type) type {
+                 return;
+             }
+             self.pending = null;
++            if (self.pending_bf16) {
++                self.pending_bf16 = false;
++                try self.tri.hcWriteback(h, h, pss, s.rank_output + r0 * dims * 2, "*bf16", inj, dummy, "*bf16", dummy, "*bf16", rs, n, dims, streams, 5, 1, 1, 1);
++                return;
++            }
+             if (self.pending_f32) {
+                 // the fp32 branch rounded once, as MODE 2 rounds its sum (a slice of one)
+                 self.pending_f32 = false;
+@@ -536,6 +545,8 @@ pub fn Pass(comptime Tri: type) type {
+             self.pos0 = pos0;
+             self.pending = null;
+             self.pending_f32 = false;
++            self.pending_bf16 = false;
++            self.out_bf16 = false;
+             // the gather writes the scratch's pinned rows, so the last pass's uploads must have read them first
+             if (!self.prepared and !self.staged) try s.ready();
+             const emb = s.hostEmb(n);
+@@ -582,18 +593,28 @@ pub fn Pass(comptime Tri: type) type {
+                 } else {
+                     try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
+                 }
+-                if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
++                if (keep.mix_branch != 0) {
++                    if (self.out_bf16) {
++                        try self.copy(keep.mix_branch, s.rank_output, n * dims * 2);
++                    } else {
++                        try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
++                    }
++                }
+                 const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
+                 self.zero_slices = false;
+                 if (layer + 1 == self.m.layers.len and self.unreadTail()) break; // head(.none) reads none of these rows
+                 if (hc.fusesQ8Decode(self, lw.mlp_hc, n, keep.mlp_hc)) {
+-                    try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
++                    const bf16_in = self.out_bf16;
++                    self.out_bf16 = false;
++                    try self.tri.hcWritebackNorm(s.h, s.h, s.pss, if (bf16_in) s.rank_output else s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, if (bf16_in) 5 else 4, 1, 1, if (bf16_in) 1 else sl.count);
+                     try hc.readoutQ8Decode(self, lw.mlp_hc, 0, n);
+                 } else if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
+                     const preq = try hc.writebackNormSlicesMaybeQ8(self, lw.mlp_hc, n, sl.stride, sl.count);
+                     try hc.readoutNative(self, lw.mlp_hc, 0, n, preq);
+                 } else {
+-                    try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
++                    const bf16_in = self.out_bf16;
++                    self.out_bf16 = false;
++                    try self.tri.hcWriteback(s.h, s.h, s.pss, if (bf16_in) s.rank_output else s.part, if (bf16_in) "*bf16" else "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, if (bf16_in) 5 else 4, 1, 1, if (bf16_in) 1 else sl.count);
+                     try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
+                 }
+                 try self.moeBlockKeep(lw, keep);
+diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
+index 9ab43fc0f..993a45841 100644
+--- a/zig/src/families/flashnext/cuda_batch_hc.zig
++++ b/zig/src/families/flashnext/cuda_batch_hc.zig
+@@ -59,7 +59,7 @@ pub fn writebackNormMaybeQ8(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, wa
+     const rs = pass.rows * dims;
+     const scale = hc_w.scale.ptr;
+     const mxfp8_mod = @import("cuda_mxfp8_tc.zig");
+-    const q8_mp: ?usize = if (want_q8 and n >= 128 and r0 == 0 and pass.tri.own != null and pass.tri.set == null) blk: {
++    const q8_mp: ?usize = if (want_q8 and n >= 128 and pass.tri.own != null and pass.tri.set == null) blk: {
+         const tc = &(pass.k.mxfp8_tc orelse break :blk null);
+         const down = hc_w.down.native orelse break :blk null;
+         _ = tc;
+@@ -73,6 +73,11 @@ pub fn writebackNormMaybeQ8(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, wa
+             return true;
+         }
+         pass.pending = null;
++        if (pass.pending_bf16) {
++            pass.pending_bf16 = false;
++            try g.hcWritebackNormQ8(pass.stream, h, h, pss, s.rank_output + r0 * dims * 2, inj, dummy, dummy, scale, norm, eps, rs, n, m_pad, dims, streams, 5, 1, 1, 1, tc.aq.ptr, tc.as.ptr);
++            return true;
++        }
+         if (pass.pending_f32) {
+             pass.pending_f32 = false;
+             try g.hcWritebackNormQ8(pass.stream, h, h, pss, s.moe_f32 + r0 * dims * 4, inj, dummy, dummy, scale, norm, eps, rs, n, m_pad, dims, streams, 4, 1, 1, 1, tc.aq.ptr, tc.as.ptr);
+@@ -88,6 +93,11 @@ pub fn writebackNormMaybeQ8(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, wa
+         return false;
+     }
+     pass.pending = null;
++    if (pass.pending_bf16) {
++        pass.pending_bf16 = false;
++        try pass.tri.hcWritebackNorm(h, h, pss, s.rank_output + r0 * dims * 2, inj, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 5, 1, 1, 1);
++        return false;
++    }
+     if (pass.pending_f32) {
+         pass.pending_f32 = false;
+         try pass.tri.hcWritebackNorm(h, h, pss, s.moe_f32 + r0 * dims * 4, inj, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 4, 1, 1, 1);
+@@ -101,7 +111,20 @@ pub fn writebackNormMaybeQ8(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, wa
+ 
+ /// Slices writeback + normalize, optionally emitting MXFP8 (aq, as) for `hc_w.down` in the same launch.
+ pub fn writebackNormSlicesMaybeQ8(pass: anytype, hc_w: wt.HcW, n: usize, stride: usize, count: usize) !bool {
++    return writebackNormSlicesAtMaybeQ8(pass, hc_w, 0, n, stride, count);
++}
++
++pub fn writebackNormSlicesAtMaybeQ8(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, stride: usize, count: usize) !bool {
+     const s = pass.s;
++    const h = s.h + r0 * wide * 2;
++    const pss = s.pss + r0 * pss_n * 4;
++    const inj = s.inj + r0 * streams * 2;
++    const norm = s.norm + r0 * wide * 2;
++    const bf16_in = pass.out_bf16;
++    pass.out_bf16 = false;
++    const br = if (bf16_in) s.rank_output + r0 * dims * 2 else s.part + r0 * dims * 4;
++    const mode: usize = if (bf16_in) 5 else 4;
++    const world: usize = if (bf16_in) 1 else count;
+     const mxfp8_mod = @import("cuda_mxfp8_tc.zig");
+     const q8_mp: ?usize = if (n >= 128 and pass.tri.own != null and pass.tri.set == null) blk: {
+         const tc = &(pass.k.mxfp8_tc orelse break :blk null);
+@@ -111,10 +134,10 @@ pub fn writebackNormSlicesMaybeQ8(pass: anytype, hc_w: wt.HcW, n: usize, stride:
+     } else null;
+     if (q8_mp) |m_pad| {
+         const tc = &pass.k.mxfp8_tc.?;
+-        try pass.tri.own.?.hcWritebackNormQ8(pass.stream, s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, hc_w.scale.ptr, s.norm, eps, stride, n, m_pad, dims, streams, 4, 1, 1, count, tc.aq.ptr, tc.as.ptr);
++        try pass.tri.own.?.hcWritebackNormQ8(pass.stream, h, h, pss, br, inj, s.dummy, s.dummy, hc_w.scale.ptr, norm, eps, stride, n, m_pad, dims, streams, mode, 1, 1, world, tc.aq.ptr, tc.as.ptr);
+         return true;
+     }
+-    try pass.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, hc_w.scale.ptr, s.norm, eps, stride, n, dims, streams, 4, 1, 1, count);
++    try pass.tri.hcWritebackNorm(h, h, pss, br, inj, s.dummy, s.dummy, hc_w.scale.ptr, norm, eps, stride, n, dims, streams, mode, 1, 1, world);
+     return false;
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index efebb1731..b79c6158c 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -58,9 +58,14 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+                 try self.copy(s.h, s.h + r * wide * 2, wide * 2);
+                 try self.copy(s.pss, s.pss + r * pss_n * 4, pss_n * 4);
+                 try self.copy(s.inj, s.inj + r * streams * 2, streams * 2);
+-                try self.copy(s.y, s.y + r * s.slots * dims * 4, s.slots * dims * 4);
+-                try self.copy(s.wts, s.wts + r * s.slots * 4, s.slots * 4);
+-                if (self.pending_f32) try self.copy(s.moe_f32, s.moe_f32 + r * dims * 4, dims * 4);
++                if (self.pending_bf16) {
++                    try self.copy(s.rank_output, s.rank_output + r * dims * 2, dims * 2);
++                } else if (self.pending_f32) {
++                    try self.copy(s.moe_f32, s.moe_f32 + r * dims * 4, dims * 4);
++                } else {
++                    try self.copy(s.y, s.y + r * s.slots * dims * 4, s.slots * dims * 4);
++                    try self.copy(s.wts, s.wts + r * s.slots * 4, s.slots * 4);
++                }
+             }
+             if (self.hooks.streams == 0) try self.writeback(0, 1);
+             try self.readout(self.m.mixer, 0, 1);
+diff --git a/zig/src/families/flashnext/cuda_batch_moe.zig b/zig/src/families/flashnext/cuda_batch_moe.zig
+index bda4eb7c7..7301f10d0 100644
+--- a/zig/src/families/flashnext/cuda_batch_moe.zig
++++ b/zig/src/families/flashnext/cuda_batch_moe.zig
+@@ -12,7 +12,11 @@ pub fn moeAdds(self: anytype, layer: usize, keep: LayerKeep) !void {
+     const s = self.s;
+     const n = self.rows;
+     // a prompt pass's rank exchange (cuda_moe_exchange.zig) already left the sum in moe_f32
+-    if (!self.pending_f32) try sumSlots(self, 0, n);
++    if (self.pending_bf16) {
++        try @import("cuda_batch_ops.zig").bf16ToF32(self.k, self.stream, s.rank_output, s.moe_f32, n * dims);
++        self.pending_bf16 = false;
++        self.pending_f32 = true;
++    } else if (!self.pending_f32) try sumSlots(self, 0, n);
+     if (add) |m| try m.add(m.ctx, layer, s.mixed, s.picks, s.wts, s.moe_f32, n);
+     if (keep.moe_branch != 0) try self.sumSlices(s.moe_f32, keep.moe_branch, true, n * dims, 1);
+     self.pending_f32 = true;
+diff --git a/zig/src/families/flashnext/cuda_collective.zig b/zig/src/families/flashnext/cuda_collective.zig
+index 1218c412c..de9f4f253 100644
+--- a/zig/src/families/flashnext/cuda_collective.zig
++++ b/zig/src/families/flashnext/cuda_collective.zig
+@@ -20,6 +20,9 @@ pub const Collective = struct {
+     rank: usize = 0,
+     failed: bool = false,
+     round_graph: ?*@import("cuda_round_graph.zig").Cache = null,
++    roce: ?*cuda.roce.Gather = null,
++
++    pub const roce_max_bytes: usize = 1024 * 1024;
+ 
+     /// `link` has completed the source/settings handshake; it stays owned by the caller.
+     pub fn init(link: wire.Link, rank: usize, timeout_ms: u64) !Collective {
+@@ -57,7 +60,47 @@ pub const Collective = struct {
+         }
+     }
+ 
++    pub fn openRoce(c: *Collective, gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream) !void {
++        if (c.failed or c.comm == null or c.roce != null) return;
++        const Adapter = struct {
++            col: *Collective,
++            rank: usize,
++            world: usize = 2,
++            pub fn gather(self: *const @This(), comptime T: type, drv: *const cuda.Driver, s: cuda.Stream, mine: T, out: []T) !void {
++                if (out.len != 2) return error.BadRank;
++                const size = @sizeOf(T);
++                var dev = try cuda.DeviceBuffer.alloc(drv, size * 2);
++                defer dev.free();
++                errdefer self.col.abort();
++                try dev.uploadAsync(self.rank * size, std.mem.asBytes(&mine), s.handle);
++                try self.col.link.checkPeer();
++                try self.col.submitted(self.col.lib.api.ncclAllGather(dev.ptr + self.rank * size, dev.ptr, size, .u8, self.col.comm, s.handle));
++                try self.col.wait(null, wire.deadline(self.col.timeout_ms));
++                try self.col.finish(s);
++                try dev.download(0, std.mem.sliceAsBytes(out));
++            }
++        };
++        const adapter: Adapter = .{ .col = c, .rank = c.rank };
++        c.roce = try cuda.roce.Gather.initAny(gpa, io, d, &adapter, stream, cuda.roce.wanted(2), roce_max_bytes);
++    }
++
++    pub fn hasRoce(c: *const Collective) bool {
++        return c.roce != null;
++    }
++
++    pub fn roceMaxBytes(c: *const Collective) usize {
++        return if (c.roce) |r| r.max_bytes else 0;
++    }
++
++    pub fn roceFits(c: *const Collective, bytes: usize) bool {
++        return if (c.roce) |r| r.fits(bytes) else false;
++    }
++
+     pub fn deinit(c: *Collective) void {
++        if (c.roce) |r| {
++            c.roce = null;
++            r.deinit();
++        }
+         // Abort is local and also releases an idle communicator if its peer exited first.
+         c.abort();
+         c.lib.close();
+@@ -89,6 +132,7 @@ pub const Collective = struct {
+     pub fn finish(c: *Collective, stream: cuda.Stream) !void {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         try c.wait(stream, wire.deadline(c.timeout_ms));
++        if (c.roce) |r| try r.check();
+     }
+ 
+     pub fn benchmarkShape(c: *Collective) !nccl.Shape {
+@@ -126,6 +170,11 @@ pub const Collective = struct {
+     fn gatherType(c: *Collective, stream: cuda.Stream, local: u64, out: u64, count: usize, dtype: nccl.DataType) !void {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         if (count == 0) return;
++        const elem: usize = if (dtype == .f32) 4 else 2;
++        const bytes = count * elem;
++        if (c.roce) |r| if (r.fits(bytes) and local % 16 == 0 and out % 16 == 0 and (out + bytes * 2 <= local or local + bytes <= out)) {
++            return r.gather(stream.handle, local, out, bytes);
++        };
+         errdefer c.abort();
+         try c.link.checkPeer();
+         try c.submitted(c.lib.api.ncclAllGather(local, out, count, dtype, c.comm, stream.handle));
+@@ -144,16 +193,22 @@ pub const Collective = struct {
+     pub fn sum(c: *Collective, stream: cuda.Stream, values: u64, count: usize) !void {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         if (count == 0) return;
++        if (c.roce) |r| if (r.sum_f32_fn != null and r.fits(count * 4) and values % 16 == 0) {
++            return r.sumF32(stream.handle, values, count * 4);
++        };
+         errdefer c.abort();
+         try c.link.checkPeer();
+         try c.submitted(c.lib.api.ncclAllReduce(values, values, count, .f32, .sum, c.comm, stream.handle));
+         try c.wait(null, wire.deadline(c.timeout_ms));
+     }
+ 
+-    /// BF16 sum is enqueued on the compute stream (2x less wire traffic than FP32 for large chunks).
++    /// BF16 sum is enqueued on the compute stream (2x less wire traffic; direct RoCEv2 RDMA when <= roce_max_bytes).
+     pub fn sumBf16(c: *Collective, stream: cuda.Stream, values: u64, count: usize) !void {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         if (count == 0) return;
++        if (c.roce) |r| if (r.sum_bf16_fn != null and r.fits(count * 2) and values % 16 == 0) {
++            return r.sumBf16(stream.handle, values, count * 2);
++        };
+         errdefer c.abort();
+         try c.link.checkPeer();
+         try c.submitted(c.lib.api.ncclAllReduce(values, values, count, .bf16, .sum, c.comm, stream.handle));
+@@ -169,4 +224,6 @@ pub const Collective = struct {
+         try c.submitted(c.api.ncclReduceScatter(values, values + c.rank * count * 4, count, .f32, .sum, c.comm, stream.handle));
+         try c.wait(null, wire.deadline(c.timeout_ms));
+     }
++
++
+ };
+diff --git a/zig/src/families/flashnext/cuda_dense_split.zig b/zig/src/families/flashnext/cuda_dense_split.zig
+index e7d450487..367b1088d 100644
+--- a/zig/src/families/flashnext/cuda_dense_split.zig
++++ b/zig/src/families/flashnext/cuda_dense_split.zig
+@@ -37,7 +37,7 @@ pub fn tpFast() bool {
+     return environment.read(bool, "TF_FLASHNEXT_TP_FAST", true) catch true;
+ }
+ 
+-/// TF_FLASHNEXT_TP_BF16=1 (default): AllReduce dense/MoE sums in BF16 for n >= 32 (2x less RoCEv2 wire traffic).
++/// TF_FLASHNEXT_TP_BF16=1 (default): AllReduce dense/MoE sums in BF16 for all n >= 1 (fused BF16 HC writeback).
+ pub fn tpBf16() bool {
+     return environment.read(bool, "TF_FLASHNEXT_TP_BF16", true) catch true;
+ }
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index fdc40f7bb..814f55cb7 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -35,13 +35,16 @@ const Fns = struct {
+     wb0: cuda.Function,
+     wb_moe: cuda.Function,
+     wb_slices: cuda.Function,
++    wb_bf16: cuda.Function,
+     // each writeback with fn_hc_normalize in one block a row (2560 columns, 4 streams): the same bits
+     wbn0: cuda.Function,
+     wbn_moe: cuda.Function,
+     wbn_slices: cuda.Function,
++    wbn_bf16: cuda.Function,
+     wbn0_q8: cuda.Function,
+     wbn_moe_q8: cuda.Function,
+     wbn_slices_q8: cuda.Function,
++    wbn_bf16_q8: cuda.Function,
+     tap: cuda.Function, // fn_tap_rows: a drafter's tap of the streams into its ring
+     normalize: cuda.Function,
+     normalize_cols: cuda.Function, // fn_hc_normalize's bits over 256-column slices (dims a multiple of 256)
+@@ -161,12 +164,15 @@ pub const Glue = struct {
+             .wb0 = try g.hc.function("fn_hc_writeback0"),
+             .wb_moe = try g.hc.function("fn_hc_writeback_moe"),
+             .wb_slices = try g.hc.function("fn_hc_writeback_slices"),
++            .wb_bf16 = try g.hc.function("fn_hc_writeback_bf16"),
+             .wbn0 = try g.hc.function("fn_hc_writeback_norm0"),
+             .wbn_moe = try g.hc.function("fn_hc_writeback_norm_moe"),
+             .wbn_slices = try g.hc.function("fn_hc_writeback_norm_slices"),
++            .wbn_bf16 = try g.hc.function("fn_hc_writeback_norm_bf16"),
+             .wbn0_q8 = try g.hc.function("fn_hc_writeback_norm0_q8"),
+             .wbn_moe_q8 = try g.hc.function("fn_hc_writeback_norm_moe_q8"),
+             .wbn_slices_q8 = try g.hc.function("fn_hc_writeback_norm_slices_q8"),
++            .wbn_bf16_q8 = try g.hc.function("fn_hc_writeback_norm_bf16_q8"),
+             .tap = try g.hc.function("fn_tap_rows"),
+             .normalize = try g.hc.function("fn_hc_normalize"),
+             .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
+@@ -559,6 +565,11 @@ pub const Glue = struct {
+                 ints(&a, &.{world});
+                 try go(g.f.wbn_slices, s, grid, 256, 0, &a);
+             },
++            5 => {
++                ptrs(&a, &.{ h, hout, pss, branch, inj, scale, norm });
++                a.add(eps);
++                try go(g.f.wbn_bf16, s, grid, 256, 0, &a);
++            },
+             else => return error.RowShape,
+         }
+     }
+@@ -594,6 +605,13 @@ pub const Glue = struct {
+                 ints(&a, &.{rows});
+                 try go(g.f.wbn_slices_q8, s, grid, 256, 0, &a);
+             },
++            5 => {
++                ptrs(&a, &.{ h, hout, pss, branch, inj, scale, norm });
++                a.add(eps);
++                ptrs(&a, &.{ aq, as });
++                ints(&a, &.{rows});
++                try go(g.f.wbn_bf16_q8, s, grid, 256, 0, &a);
++            },
+             else => return error.RowShape,
+         }
+     }
+@@ -620,6 +638,11 @@ pub const Glue = struct {
+                 ints(&a, &.{ dims, streams, world });
+                 try go(g.f.wb_slices, s, grid, 256, 0, &a);
+             },
++            5 => {
++                ptrs(&a, &.{ h, hout, pss, branch, inj });
++                ints(&a, &.{ dims, streams });
++                try go(g.f.wb_bf16, s, grid, 256, 0, &a);
++            },
+             else => return error.RowShape,
+         }
+     }
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 6b3594d3f..65c8b6db0 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -553,6 +553,28 @@ pub fn Namespace(comptime Tri: type) type {
+         /// Each window keeps its first rows (a chain's prefix): the DeltaNet states replayed over them alone.
+         fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+             const self = of(ptr);
++            if (self.ranks) |rk| if (windows.len > 1 and windows.len <= round_streams) {
++                var seqs: [round_streams]*prompt.Seq = undefined;
++                var ds: [round_streams]*mtp.Draft = undefined;
++                var counts: [round_streams]usize = undefined;
++                var kn: usize = 0;
++                for (windows, paths) |w, path| {
++                    if (path.len == 0 or path.len > w.rows()) return error.CannotRewind;
++                    for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
++                    const l = try self.lane(w.stream);
++                    if (l.draft) |*d| {
++                        if (d.open) {
++                            seqs[kn] = &l.seq;
++                            ds[kn] = d;
++                            counts[kn] = path.len;
++                            kn += 1;
++                        } else if (path.len != d.rows) return error.CannotRewind;
++                    } else if (path.len != w.rows()) return error.CannotRewind;
++                }
++                if (kn > 1) return rk.keepMany(Tri, self.tri(), seqs[0..kn], ds[0..kn], counts[0..kn]);
++                if (kn == 1) return rk.keep(Tri, self.tri(), seqs[0], ds[0], counts[0]);
++                return;
++            };
+             for (windows, paths) |w, path| {
+                 if (path.len == 0 or path.len > w.rows()) return error.CannotRewind;
+                 for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
+diff --git a/zig/src/families/flashnext/cuda_lanes_draft.zig b/zig/src/families/flashnext/cuda_lanes_draft.zig
+index ef4952e79..6c22ff6c8 100644
+--- a/zig/src/families/flashnext/cuda_lanes_draft.zig
++++ b/zig/src/families/flashnext/cuda_lanes_draft.zig
+@@ -61,6 +61,34 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, total_width: us
+     var stops: [mtp_ops.max_lanes]f64 = undefined;
+     var outs: [mtp_ops.max_lanes]*mtp.Chain = undefined;
+     var which: [mtp_ops.max_lanes]usize = undefined;
++    if (self.ranks) |ranks| {
++        var kseqs: [mtp_ops.max_lanes]*@import("cuda_prompt.zig").Seq = undefined;
++        var kds: [mtp_ops.max_lanes]*mtp.Draft = undefined;
++        var kcounts: [mtp_ops.max_lanes]usize = undefined;
++        var kn: usize = 0;
++        for (requests) |r| {
++            if (r.lanes != null) continue;
++            if (mtp.isSampled(r.stream.sampling) and !sampledHeads()) continue;
++            const l = try self.lane(r.stream);
++            const d = if (l.draft) |*x| x else continue;
++            if (d.media != null or !d.open) continue;
++            if (r.rows) |path| {
++                for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
++                if (r.follow.len < path.len) return error.PositionMismatch;
++                kseqs[kn] = &l.seq;
++                kds[kn] = d;
++                kcounts[kn] = path.len;
++                kn += 1;
++            } else {
++                kseqs[kn] = &l.seq;
++                kds[kn] = d;
++                kcounts[kn] = d.rows;
++                kn += 1;
++            }
++        }
++        if (kn > 1) try ranks.keepMany(@TypeOf(self.tri()), self.tri(), kseqs[0..kn], kds[0..kn], kcounts[0..kn])
++        else if (kn == 1) try ranks.keep(@TypeOf(self.tri()), self.tri(), kseqs[0], kds[0], kcounts[0]);
++    }
+     var n: usize = 0;
+     for (requests, 0..) |r, ri| {
+         if (r.lanes != null) continue;
+@@ -72,8 +100,10 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, total_width: us
+             for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
+             if (r.follow.len < path.len) return error.PositionMismatch;
+         }
+-        if (r.rows) |path| try self.ops().rollback(&l.seq, d, path.len) else {
+-            if (d.open) try self.ops().rollback(&l.seq, d, d.rows);
++        if (d.open) {
++            if (r.rows) |path| try self.ops().rollback(&l.seq, d, path.len) else try self.ops().rollback(&l.seq, d, d.rows);
++        } else if (r.rows) |path| {
++            if (path.len != d.rows) return error.CannotRewind;
+         }
+         if (r.position != l.seq.fed + 1) return error.PositionMismatch;
+         const room = l.seq.cap - l.seq.fed - 1;
+diff --git a/zig/src/families/flashnext/cuda_lanes_restore_test.zig b/zig/src/families/flashnext/cuda_lanes_restore_test.zig
+index 16abbfd2d..b691f7368 100644
+--- a/zig/src/families/flashnext/cuda_lanes_restore_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_restore_test.zig
+@@ -79,6 +79,7 @@ pub fn run(comptime Cuda: type, comptime open: anytype, comptime restore: anytyp
+     var rank: ranks.Session = .{ .gpa = a, .rank = 0, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = &engine };
+     rank.collective.failed = false;
+     rank.collective.round_graph = null;
++    rank.collective.roce = null;
+     var ids = [_]u32{1};
+     var head: mtp.Head = undefined;
+     head.ids = &ids;
+@@ -166,6 +167,7 @@ fn follower(comptime Cuda: type, frames: []const wire.Header, setup: *const fn (
+     var rank: ranks.Session = .{ .gpa = a, .rank = 1, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = &engine, .drafting = true };
+     rank.collective.failed = false;
+     rank.collective.round_graph = null;
++    rank.collective.roce = null;
+     rank.collective.comm = null;
+     defer rank.seqs.deinit(a);
+     defer rank.windows.deinit(a);
+diff --git a/zig/src/families/flashnext/cuda_moe_exchange_test.zig b/zig/src/families/flashnext/cuda_moe_exchange_test.zig
+index 6f19bf72d..7f79861b9 100644
+--- a/zig/src/families/flashnext/cuda_moe_exchange_test.zig
++++ b/zig/src/families/flashnext/cuda_moe_exchange_test.zig
+@@ -80,6 +80,7 @@ fn collective(pair: *[2]c_int, rank: usize, timeout_ms: u64) !Collective {
+     var c: Collective = undefined;
+     c.failed = false;
+     c.round_graph = null;
++    c.roce = null;
+     c.comm = @ptrFromInt(0x1000);
+     c.link = .{ .fd = pair[0] };
+     c.timeout_ms = timeout_ms;
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index 9b450cd0c..7137e87b7 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -77,15 +77,17 @@ pub fn runPlanned(self: anytype, native: *const mixed.Owned, n: usize, pairs: us
+     if (native.world != 1) {
+         const collective = self.m.collective orelse return error.TensorParallelUnavailable;
+         if (native.split_fast) {
+-            if (@import("cuda_dense_split.zig").tpBf16() and n >= 32) {
++            if (@import("cuda_dense_split.zig").tpBf16()) {
+                 try @import("cuda_batch_moe.zig").sumSlotsBf16(self, 0, n, s.rank_output);
+                 try collective.sumBf16(self.stream, s.rank_output, n * dims);
+-                try @import("cuda_batch_ops.zig").bf16ToF32(self.k, self.stream, s.rank_output, s.moe_f32, n * dims);
++                self.pending_bf16 = true;
++                self.pending_f32 = false;
+             } else {
+                 try @import("cuda_batch_moe.zig").sumSlots(self, 0, n);
+                 try collective.sum(self.stream, s.moe_f32, n * dims);
++                self.pending_f32 = true;
++                self.pending_bf16 = false;
+             }
+-            self.pending_f32 = true;
+             return;
+         }
+         if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index 2f33a652e..ad7b77a77 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -417,6 +417,14 @@ pub fn Ops(comptime Tri: type) type {
+ 
+         /// Keep the window's first `keep` rows (Python forward.commit) from its saved rows; a repeat is a no-op.
+         pub fn rollback(o: Self, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
++            return o.rollbackMode(seq, d, keep, true);
++        }
++
++        pub fn rollbackEager(o: Self, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
++            return o.rollbackMode(seq, d, keep, false);
++        }
++
++        fn rollbackMode(o: Self, seq: *prompt.Seq, d: *Draft, keep: usize, use_graph: bool) !void {
+             if (o.main) |m| return m.rollback(m.ptr, seq, d, keep);
+             o.e.round_graph.clear();
+             if (keep == 0 or keep > d.rows) return error.CannotRewind;
+@@ -443,7 +451,7 @@ pub fn Ops(comptime Tri: type) type {
+                 d.open = false;
+                 return;
+             }
+-            try roll.replay(e, s, seq, d, keep);
++            if (use_graph) try roll.replay(e, s, seq, d, keep) else try roll.replayEager(e, s, seq, d, keep);
+             d.rows = keep;
+             d.open = false;
+         }
+diff --git a/zig/src/families/flashnext/cuda_mtp_roll.zig b/zig/src/families/flashnext/cuda_mtp_roll.zig
+index 964ff6365..b83938878 100644
+--- a/zig/src/families/flashnext/cuda_mtp_roll.zig
++++ b/zig/src/families/flashnext/cuda_mtp_roll.zig
+@@ -73,6 +73,11 @@ pub fn replay(e: *prompt.Engine, s: *parts.Scratch, seq: *prompt.Seq, d: *Draft,
+     return graphed(e, s, seq, d, keep, Replay{ .e = e, .st = e.stream.*, .s = s, .seq = seq, .d = d, .keep = keep });
+ }
+ 
++/// Direct replay without mutating a shared cached CUgraphExec (safe for batched multi-stream keepMany on one stream).
++pub fn replayEager(e: *prompt.Engine, s: *parts.Scratch, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
++    return (Replay{ .e = e, .st = e.stream.*, .s = s, .seq = seq, .d = d, .keep = keep }).run();
++}
++
+ /// `r` (no collective runs in it) as the engine's rollback graph for these buffers and rows, or eagerly when off.
+ pub fn graphed(e: anytype, s: *const parts.Scratch, seq: anytype, d: anytype, keep: usize, r: anytype) !void {
+     if (!window_graph.enabled()) return r.run();
+diff --git a/zig/src/families/flashnext/cuda_rank_engine.zig b/zig/src/families/flashnext/cuda_rank_engine.zig
+index 3dc113889..6865db7a8 100644
+--- a/zig/src/families/flashnext/cuda_rank_engine.zig
++++ b/zig/src/families/flashnext/cuda_rank_engine.zig
+@@ -162,6 +162,7 @@ pub const Session = struct {
+     pub fn afterLoad(s: *Session, io: std.Io, ctx: *const cuda.Context, stream: cuda.Stream) !void {
+         _ = try s.room(std.math.maxInt(u64));
+         s.benchmark_group = try @import("core").benchmark_group.cuda(s.gpa, io, ctx, &s.collective, stream);
++        try s.collective.openRoce(s.gpa, io, ctx.d, stream);
+     }
+ 
+     pub fn command(s: *Session, input: wire.Header, payload: []const u8) !wire.Header {
+@@ -271,6 +272,24 @@ pub const Session = struct {
+         try s.ack(h);
+     }
+ 
++    /// Batched local rollback for up to 32 streams in one TCP round-trip and one trailing GPU stream sync.
++    pub fn keepMany(s: *Session, comptime Tri: type, tri: Tri, seqs: []const *prompt.Seq, ds: []const *mtp.Draft, counts: []const usize) !void {
++        if (!s.drafting or seqs.len == 0 or seqs.len > 32 or seqs.len != ds.len or seqs.len != counts.len) return error.CannotRewind;
++        var raw: [32 * 12]u8 = undefined;
++        for (seqs, ds, counts, 0..) |q, d, count, i| {
++            if (q.rank_id == 0 or count == 0 or count > d.rows or count > mtp.max_rows) return error.CannotRewind;
++            std.mem.writeInt(u64, raw[i * 12 ..][0..8], q.rank_id, .little);
++            std.mem.writeInt(u32, raw[i * 12 + 8 ..][0..4], @intCast(count), .little);
++        }
++        const bytes = raw[0 .. seqs.len * 12];
++        const h = try s.command(.{ .kind = .keep_many, .arg = seqs.len, .bytes = @intCast(bytes.len) }, bytes);
++        errdefer s.poison();
++        const ops: mtp.Ops(Tri) = .{ .e = s.engine, .tri = tri, .h = undefined };
++        for (seqs, ds, counts) |q, d, count| try ops.rollbackEager(q, d, count);
++        try s.collective.finish(s.engine.stream.*);
++        try s.ack(h);
++    }
++
+     fn window(s: *Session, q: *prompt.Seq) !*mtp.Draft {
+         const item = try s.windows.getOrPut(s.gpa, q.rank_id);
+         if (!item.found_existing) {
+@@ -391,6 +410,19 @@ pub const Session = struct {
+                 try ops.rollback(q, d, @intCast(h.arg));
+                 try s.collective.finish(s.engine.stream.*);
+             },
++            .keep_many => {
++                if (!s.drafting) return error.UnsupportedRankOperation;
++                const ops: mtp.Ops(Tri) = .{ .e = s.engine, .tri = tri, .h = undefined };
++                const n: usize = @intCast(h.arg);
++                for (0..n) |i| {
++                    const id = std.mem.readInt(u64, payload[i * 12 ..][0..8], .little);
++                    const count: usize = std.mem.readInt(u32, payload[i * 12 + 8 ..][0..4], .little);
++                    const q = s.seqs.get(id) orelse return error.UnknownRankSequence;
++                    const d = s.windows.getPtr(id) orelse return error.CannotRewind;
++                    try ops.rollbackEager(q, d, count);
++                }
++                try s.collective.finish(s.engine.stream.*);
++            },
+             .drop_seq => {
+                 s.engine.round_graph.clear();
+                 if (s.windows.fetchRemove(h.object)) |entry| {
+@@ -458,6 +490,7 @@ pub fn shape(h: wire.Header) !void {
+         .forward => if (h.object == 0 or h.arg != 0 or h.bytes == 0 or h.bytes % 4 != 0 or (h.flags != @backingInt(prompt.batch.Logits.last) and h.flags != @backingInt(prompt.batch.Logits.none))) return error.BadRankFrame,
+         .verify => if (h.object == 0 or h.arg != 0 or h.flags != 0 or h.bytes == 0 or h.bytes % 4 != 0 or h.bytes / 4 > mtp.max_rows) return error.BadRankFrame,
+         .keep => if (h.object == 0 or h.arg == 0 or h.arg > mtp.max_rows or h.bytes != 0 or h.flags != 0) return error.BadRankFrame,
++        .keep_many => if (h.object != 0 or h.flags != 0 or h.arg == 0 or h.arg > 32 or h.bytes != h.arg * 12) return error.BadRankFrame,
+         .verify_many => if (h.object != 0 or h.flags != 0 or h.arg == 0 or h.arg > verify_rows.max_windows or h.bytes < 16 * h.arg or h.bytes > verify_rows.max_bytes) return error.BadRankFrame,
+         .round => if (h.object != 0 or h.arg != 0 or h.flags != 0 or h.bytes == 0 or h.bytes % 12 != 0 or h.bytes / 12 > 32) return error.BadRankFrame,
+         .save, .restore => if (h.object == 0 or h.arg == 0 or h.bytes != 0 or h.flags != 0) return error.BadRankFrame,
+diff --git a/zig/src/families/flashnext/cuda_rank_media_test.zig b/zig/src/families/flashnext/cuda_rank_media_test.zig
+index 168328049..33e9483a6 100644
+--- a/zig/src/families/flashnext/cuda_rank_media_test.zig
++++ b/zig/src/families/flashnext/cuda_rank_media_test.zig
+@@ -92,6 +92,7 @@ fn session(engine: *prompt.Engine, rank: usize, pair: *[2]c_int) !ranks.Session
+     var s: ranks.Session = .{ .gpa = std.testing.allocator, .rank = rank, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = engine };
+     s.collective.failed = false;
+     s.collective.round_graph = null;
++    s.collective.roce = null;
+     s.collective.comm = @ptrFromInt(0x1000);
+     s.collective.link = .{ .fd = pair[0] };
+     s.collective.timeout_ms = 1000;
+diff --git a/zig/src/families/flashnext/cuda_rank_start_test.zig b/zig/src/families/flashnext/cuda_rank_start_test.zig
+index dbaba247f..116bb4811 100644
+--- a/zig/src/families/flashnext/cuda_rank_start_test.zig
++++ b/zig/src/families/flashnext/cuda_rank_start_test.zig
+@@ -47,6 +47,7 @@ fn session(rank: usize, pair: *[2]c_int) !ranks.Session {
+     var s: ranks.Session = .{ .gpa = std.testing.allocator, .rank = rank, .link = .{ .fd = pair[0] }, .collective = undefined };
+     s.collective.failed = false;
+     s.collective.round_graph = null;
++    s.collective.roce = null;
+     s.collective.comm = @ptrFromInt(0x1000);
+     s.collective.link = .{ .fd = pair[0] };
+     s.collective.timeout_ms = 50;
+diff --git a/zig/src/families/flashnext/cuda_rank_wire.zig b/zig/src/families/flashnext/cuda_rank_wire.zig
+index 10a3154d4..b42cc06f3 100644
+--- a/zig/src/families/flashnext/cuda_rank_wire.zig
++++ b/zig/src/families/flashnext/cuda_rank_wire.zig
+@@ -7,7 +7,7 @@ const net = std.Io.net;
+ const auth = platform.rank_auth;
+ 
+ pub const max_payload = 1 << 20;
+-pub const Kind = enum(u32) { hello = 1, ready, create, forward, round, drop_seq, save, restore, drop_snap, stop, ack, verify, keep, media, verify_many };
++pub const Kind = enum(u32) { hello = 1, ready, create, forward, round, drop_seq, save, restore, drop_snap, stop, ack, verify, keep, media, verify_many, keep_many };
+ pub const Header = struct {
+     kind: Kind,
+     sequence: u64 = 0,
+diff --git a/zig/src/families/flashnext/cuda_split_lane.zig b/zig/src/families/flashnext/cuda_split_lane.zig
+index faf924bac..871e53c2f 100644
+--- a/zig/src/families/flashnext/cuda_split_lane.zig
++++ b/zig/src/families/flashnext/cuda_split_lane.zig
+@@ -25,16 +25,16 @@ pub fn outPreQuant(self: anytype, x: u64, xs: u64, lw: *const Layer, prequant: b
+     const c = self.m.collective orelse return error.TensorParallelUnavailable;
+     const width = lw.heads.valueDim();
+     if (n == 0 or n > s.cap or !lw.heads.eql(.half)) return error.UnexpectedTensor;
+-    // Fast TP=2 path (TF_FLASHNEXT_TP_FAST=1): column-cut [dims, width] + 1 AllReduce (BF16 for n >= 32, FP32 for n < 32).
++    // Fast TP=2 path (TF_FLASHNEXT_TP_FAST=1): column-cut [dims, width] + 1 BF16 AllReduce (all n >= 1).
+     if (native.n == dims and native.k == width and cut.width() == width and cut.from == c.rank * width) {
+-        if (@import("cuda_dense_split.zig").tpBf16() and n >= 32) {
++        if (@import("cuda_dense_split.zig").tpBf16()) {
+             if (prequant) {
+                 try self.k.mxfp8_tc.?.runPreQuant(self.stream, n, native, s.rank_output, .bf16);
+             } else {
+                 try self.k.nativeMatmul(self.stream, x, width, n, native, s.rank_output, s.native_part, .bf16);
+             }
+             try c.sumBf16(self.stream, s.rank_output, n * dims);
+-            try ops.bf16ToF32(self.k, self.stream, s.rank_output, s.part, n * dims);
++            self.out_bf16 = true;
+         } else {
+             if (prequant) {
+                 try self.k.mxfp8_tc.?.runPreQuant(self.stream, n, native, s.part, .f32);
+@@ -42,6 +42,7 @@ pub fn outPreQuant(self: anytype, x: u64, xs: u64, lw: *const Layer, prequant: b
+                 try self.k.nativeMatmul(self.stream, x, width, n, native, s.part, s.native_part, .f32);
+             }
+             try c.sum(self.stream, s.part, n * dims);
++            self.out_bf16 = false;
+         }
+         return 1;
+     }
+diff --git a/zig/src/families/flashnext/cuda_split_lane_test.zig b/zig/src/families/flashnext/cuda_split_lane_test.zig
+index 327bac9ec..93ba6e4d6 100644
+--- a/zig/src/families/flashnext/cuda_split_lane_test.zig
++++ b/zig/src/families/flashnext/cuda_split_lane_test.zig
+@@ -126,6 +126,7 @@ const Rig = struct {
+         r.c.rank = 0;
+         r.c.failed = false;
+         r.c.round_graph = null;
++        r.c.roce = null;
+         r.c.comm = @ptrFromInt(0x1000);
+         r.c.link = .{ .fd = r.pair[0] };
+         r.c.timeout_ms = 1000;
+-- 
+2.43.0
+

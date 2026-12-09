@@ -1,0 +1,279 @@
+From a91703bc419d3f6992c33a46a0bb1f07e2606ec8 Mon Sep 17 00:00:00 2001
+From: Ciprian Ursu <ursuciprian@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:52:54 +0200
+Subject: [PATCH 2/3] flashnext: restore late-log cadence and isolate decode
+ path from prefill HC Q8 fusion
+
+---
+ zig/kernels/cuda/flashnext_hc.cu              | 150 ++++++++++++------
+ zig/src/families/flashnext/cuda_batch_hc.zig  |   4 +-
+ .../families/flashnext/cuda_batch_side.zig    |   2 +-
+ zig/src/families/flashnext/cuda_mtp_ops.zig   |   1 -
+ .../families/flashnext/cuda_shared_split.zig  |   2 +-
+ 5 files changed, 108 insertions(+), 51 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index 2364e73ad..994a1c28c 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -3,7 +3,6 @@
+ // glue.py and qmm.py's arithmetic and bf16 rounding points, the 4-bit dots on mma tiles with K in ascending order.
+ 
+ #include <cuda_bf16.h>
+-#include <cuda_fp8.h>
+ #include <stdint.h>
+ 
+ #include "common/fold.cuh"
+@@ -116,33 +115,16 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_slices(const _
+ }
+ 
+ // hc_writeback<MODE> then fn_hc_normalize in one block a row, slices summed and added in their order: the same bits.
+-template <int MODE, int NC, int S, bool EMIT_Q8 = false>
++template <int MODE, int NC, int S>
+ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
+                                                   const float* __restrict__ BR, const __nv_bfloat16* __restrict__ INJ,
+                                                   const float* __restrict__ Y, const float* __restrict__ WTS,
+                                                   const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ NORM,
+-                                                  long long RS, float eps, int TOPK, int SLOTS, int WORLD,
+-                                                  uint8_t* __restrict__ AQ = nullptr, uint8_t* __restrict__ AS = nullptr, int M = 0) {
++                                                  long long RS, float eps, int TOPK, int SLOTS, int WORLD) {
+     constexpr int D = NC * 256;
+     __shared__ float red[NC][8][S];
+     __shared__ float rinv[S];
+     const int r = blockIdx.x, warp = threadIdx.x >> 5;
+-    if constexpr (EMIT_Q8) {
+-        if (r >= M) {
+-            constexpr int WIDE = S * D;
+-            constexpr int NG = WIDE >> 5;
+-            #pragma unroll
+-            for (int c = 0; c < NC; ++c) {
+-                #pragma unroll
+-                for (int s = 0; s < S; ++s) {
+-                    const int col = s * D + c * 256 + threadIdx.x;
+-                    AQ[static_cast<size_t>(r) * WIDE + col] = 0u;
+-                    if ((threadIdx.x & 31) == 0) AS[static_cast<size_t>(r) * NG + (col >> 5)] = 127u;
+-                }
+-            }
+-            return;
+-        }
+-    }
+     float hv[NC][S];
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) {
+@@ -190,29 +172,8 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
+ #pragma unroll
+         for (int s = 0; s < S; ++s) {
+             const int col = s * D + c * 256 + threadIdx.x;
+-            const __nv_bfloat16 bval = __float2bfloat16_rn(__fmul_rn(__fmul_rn(hv[c][s], rinv[s]), SCALE[col]));
+-            NORM[static_cast<long long>(r) * S * D + col] = bval;
+-            if constexpr (EMIT_Q8) {
+-                constexpr int WIDE = S * D;
+-                constexpr int NG = WIDE >> 5;
+-                const float fv = __bfloat162float(bval);
+-                float amax = fabsf(fv);
+-                #pragma unroll
+-                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+-                uint8_t sb = 127u;
+-                if (amax > 0.0f) {
+-                    int exp;
+-                    (void)frexpf(amax, &exp);
+-                    int sh = exp - 9;
+-                    if (ldexpf(amax, -sh) > 448.0f) sh += 1;
+-                    int b = sh + 127;
+-                    sb = static_cast<uint8_t>(b < 0 ? 0 : (b > 254 ? 254 : b));
+-                }
+-                const float inv_s = __uint_as_float(static_cast<uint32_t>(254 - sb) << 23);
+-                const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(fv * inv_s, __NV_SATFINITE, __NV_E4M3);
+-                AQ[static_cast<size_t>(r) * WIDE + col] = static_cast<uint8_t>(q);
+-                if ((threadIdx.x & 31) == 0) AS[static_cast<size_t>(r) * NG + (col >> 5)] = sb;
+-            }
++            NORM[static_cast<long long>(r) * S * D + col] =
++                __float2bfloat16_rn(__fmul_rn(__fmul_rn(hv[c][s], rinv[s]), SCALE[col]));
+         }
+ }
+ 
+@@ -236,21 +197,118 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices(co
+     hc_writeback_norm<4, TF_FLASHNEXT_NC, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
+ }
+ 
++#include <cuda_fp8.h>
++
++// Fused writeback + normalize + warp-level MXFP8 (AQ, AS) emission for M_pad-aligned prefill/wide verify.
++template <int MODE, int NC, int S>
++__device__ __forceinline__ void hc_writeback_norm_q8(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
++                                                     const float* __restrict__ BR, const __nv_bfloat16* __restrict__ INJ,
++                                                     const float* __restrict__ Y, const float* __restrict__ WTS,
++                                                     const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ NORM,
++                                                     long long RS, float eps, int TOPK, int SLOTS, int WORLD,
++                                                     uint8_t* __restrict__ AQ, uint8_t* __restrict__ AS, int M) {
++    constexpr int D = NC * 256;
++    constexpr int WIDE = S * D;
++    constexpr int NG = WIDE >> 5;
++    __shared__ float red[NC][8][S];
++    __shared__ float rinv[S];
++    const int r = blockIdx.x, warp = threadIdx.x >> 5;
++    if (r >= M) {
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++#pragma unroll
++            for (int s = 0; s < S; ++s) {
++                const int col = s * D + c * 256 + threadIdx.x;
++                AQ[static_cast<size_t>(r) * WIDE + col] = 0u;
++                if ((threadIdx.x & 31) == 0) AS[static_cast<size_t>(r) * NG + (col >> 5)] = 127u;
++            }
++        }
++        return;
++    }
++    float hv[NC][S];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const int d = c * 256 + threadIdx.x;
++        float branch = 0.0f;
++        if constexpr (MODE == 4) {
++            float acc = BR[static_cast<long long>(r) * D + d];
++            for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
++            branch = rbf(acc);
++        } else if constexpr (MODE == 2) {
++            float acc = 0.0f;
++            for (int k = 0; k <= TOPK; ++k) {
++                const long long at = static_cast<long long>(r) * SLOTS + k;
++                acc = __fmaf_rn(Y[at * D + d], WTS[at], acc);
++            }
++            branch = rbf(acc);
++        }
++#pragma unroll
++        for (int s = 0; s < S; ++s) {
++            const long long at = static_cast<long long>(r) * S * D + static_cast<long long>(s) * D + d;
++            float v = bf(H[at]);
++            if constexpr (MODE != 0) {
++                v = rbf(__fmaf_rn(branch, bf(INJ[r * S + s]), v));
++                HOUT[at] = __float2bfloat16_rn(v);
++            }
++            hv[c][s] = v;
++            const float ss = warp_sum(__fmul_rn(v, v));
++            if ((threadIdx.x & 31) == 0) red[c][warp][s] = ss;
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x < S) {
++        float all = 0.0f;
++        for (int c = 0; c < NC; ++c) {
++            float total = 0.0f;
++            for (int w = 0; w < 8; ++w) total = __fadd_rn(total, red[c][w][threadIdx.x]);
++            PSS[(static_cast<long long>(r) * NC + c) * S + threadIdx.x] = total;
++            all = __fadd_rn(all, total);
++        }
++        rinv[threadIdx.x] = tf_common::rms_scale(all, D, eps);
++    }
++    __syncthreads();
++#pragma unroll
++    for (int c = 0; c < NC; ++c)
++#pragma unroll
++        for (int s = 0; s < S; ++s) {
++            const int col = s * D + c * 256 + threadIdx.x;
++            const __nv_bfloat16 bval = __float2bfloat16_rn(__fmul_rn(__fmul_rn(hv[c][s], rinv[s]), SCALE[col]));
++            NORM[static_cast<long long>(r) * S * D + col] = bval;
++            const float fv = __bfloat162float(bval);
++            float amax = fabsf(fv);
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++            uint8_t sb = 127u;
++            if (amax > 0.0f) {
++                int exp;
++                (void)frexpf(amax, &exp);
++                int sh = exp - 9;
++                if (ldexpf(amax, -sh) > 448.0f) sh += 1;
++                int b = sh + 127;
++                sb = static_cast<uint8_t>(b < 0 ? 0 : (b > 254 ? 254 : b));
++            }
++            const float inv_s = __uint_as_float(static_cast<uint32_t>(254 - sb) << 23);
++            const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(fv * inv_s, __NV_SATFINITE, __NV_E4M3);
++            AQ[static_cast<size_t>(r) * WIDE + col] = static_cast<uint8_t>(q);
++            if ((threadIdx.x & 31) == 0) AS[static_cast<size_t>(r) * NG + (col >> 5)] = sb;
++        }
++}
++
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm0_q8(const __nv_bfloat16* H, float* PSS, const float* SCALE, __nv_bfloat16* NORM, float eps,
+     uint8_t* AQ, uint8_t* AS, int M) {
+-    hc_writeback_norm<0, TF_FLASHNEXT_NC, 4, true>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, AQ, AS, M);
++    hc_writeback_norm_q8<0, TF_FLASHNEXT_NC, 4>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, AQ, AS, M);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_moe_q8(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* INJ,
+     const float* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS,
+     uint8_t* AQ, uint8_t* AS, int M) {
+-    hc_writeback_norm<2, TF_FLASHNEXT_NC, 4, true>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, AQ, AS, M);
++    hc_writeback_norm_q8<2, TF_FLASHNEXT_NC, 4>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, AQ, AS, M);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices_q8(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR,
+     const __nv_bfloat16* INJ, long long RS, const float* SCALE, __nv_bfloat16* NORM, float eps, int WORLD,
+     uint8_t* AQ, uint8_t* AS, int M) {
+-    hc_writeback_norm<4, TF_FLASHNEXT_NC, 4, true>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD, AQ, AS, M);
++    hc_writeback_norm_q8<4, TF_FLASHNEXT_NC, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD, AQ, AS, M);
+ }
+ 
+ // qmm._qmm_hcdown, block (16 rows, 64 columns, K slice): the slice's normed rows times the down rows, fp32 to PART.
+diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
+index ead49e804..9ab43fc0f 100644
+--- a/zig/src/families/flashnext/cuda_batch_hc.zig
++++ b/zig/src/families/flashnext/cuda_batch_hc.zig
+@@ -59,7 +59,7 @@ pub fn writebackNormMaybeQ8(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, wa
+     const rs = pass.rows * dims;
+     const scale = hc_w.scale.ptr;
+     const mxfp8_mod = @import("cuda_mxfp8_tc.zig");
+-    const q8_mp: ?usize = if (want_q8 and r0 == 0 and pass.tri.own != null and pass.tri.set == null) blk: {
++    const q8_mp: ?usize = if (want_q8 and n >= 128 and r0 == 0 and pass.tri.own != null and pass.tri.set == null) blk: {
+         const tc = &(pass.k.mxfp8_tc orelse break :blk null);
+         const down = hc_w.down.native orelse break :blk null;
+         _ = tc;
+@@ -103,7 +103,7 @@ pub fn writebackNormMaybeQ8(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, wa
+ pub fn writebackNormSlicesMaybeQ8(pass: anytype, hc_w: wt.HcW, n: usize, stride: usize, count: usize) !bool {
+     const s = pass.s;
+     const mxfp8_mod = @import("cuda_mxfp8_tc.zig");
+-    const q8_mp: ?usize = if (pass.tri.own != null and pass.tri.set == null) blk: {
++    const q8_mp: ?usize = if (n >= 128 and pass.tri.own != null and pass.tri.set == null) blk: {
+         const tc = &(pass.k.mxfp8_tc orelse break :blk null);
+         const down = hc_w.down.native orelse break :blk null;
+         _ = tc;
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index f277552fe..9adfcd959 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -36,7 +36,7 @@ pub const Side = struct {
+ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+     const s = pass.s;
+     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+-    if (comptime @hasDecl(@TypeOf(pass.k.*), "nativeMatmulPair")) {
++    if (n >= 128 and comptime @hasDecl(@TypeOf(pass.k.*), "nativeMatmulPair")) {
+         try pass.k.nativeMatmulPair(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+     } else {
+         try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index cb4af632e..2f33a652e 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -371,7 +371,6 @@ pub fn Ops(comptime Tri: type) type {
+         /// Whether an n-row window keeps a rollback; with a log its control word goes to the device (full: flushed).
+         fn lateBefore(o: Self, seq: *prompt.Seq, d: *Draft, n: usize) !bool {
+             if (d.log == null) return n > 1;
+-            if (n == 1 and d.pending > 0) try o.flushLate(seq, d);
+             if (d.pending + n > batch.late_rows) try o.flushLate(seq, d);
+             if (n == 1 and d.pending == 0) return false;
+             try o.lateCtl(d);
+diff --git a/zig/src/families/flashnext/cuda_shared_split.zig b/zig/src/families/flashnext/cuda_shared_split.zig
+index 3d4ad86fe..4a068faac 100644
+--- a/zig/src/families/flashnext/cuda_shared_split.zig
++++ b/zig/src/families/flashnext/cuda_shared_split.zig
+@@ -9,7 +9,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+     const dims = wt.dims;
+     const glue = self.tri.own orelse return error.NativeGlueRequired;
+     const width = if (native.split_shared) native.shared_width / 2 else native.shared_width;
+-    if (comptime @hasDecl(@TypeOf(self.k.*), "nativeMatmulPair")) {
++    if (n >= 128 and comptime @hasDecl(@TypeOf(self.k.*), "nativeMatmulPair")) {
+         try self.k.nativeMatmulPair(self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+     } else {
+         try self.k.nativeMatmul(self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+-- 
+2.43.0
+

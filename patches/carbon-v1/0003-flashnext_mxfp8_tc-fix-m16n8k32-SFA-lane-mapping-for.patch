@@ -1,0 +1,46 @@
+From 41561eaaa0cd0e9012f5b899d20526f92a0fe278 Mon Sep 17 00:00:00 2001
+From: TensorFold Carbon <carbon@local>
+Date: Mon, 7 Dec 2026 14:22:33 +0200
+Subject: [PATCH 3/3] flashnext_mxfp8_tc: fix m16n8k32 SFA lane mapping for
+ r_hi rows
+
+---
+ zig/kernels/cuda/flashnext_mxfp8_tc.cu | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_mxfp8_tc.cu b/zig/kernels/cuda/flashnext_mxfp8_tc.cu
+index 820cea6f4..910fa741a 100644
+--- a/zig/kernels/cuda/flashnext_mxfp8_tc.cu
++++ b/zig/kernels/cuda/flashnext_mxfp8_tc.cu
+@@ -23,7 +23,7 @@ __device__ __forceinline__ uint8_t ue8m0_from_amax(float amax) {
+ __device__ __forceinline__ void mma_mxfp8_m16n8k32(
+     float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+     uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+-#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200
++#if (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200) || (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 1200)
+     asm volatile(
+         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+         "{%0, %1, %2, %3}, "
+@@ -148,9 +148,7 @@ __device__ __forceinline__ void gemm_mxfp8_body(
+                 a1[i] = *reinterpret_cast<const uint32_t*>(as_q + r_hi * A_ROW_B + k_off);
+                 a2[i] = *reinterpret_cast<const uint32_t*>(as_q + r_lo * A_ROW_B + k_off + 16);
+                 a3[i] = *reinterpret_cast<const uint32_t*>(as_q + r_hi * A_ROW_B + k_off + 16);
+-                uint8_t s_lo = as_s[r_lo * 4 + h];
+-                uint8_t s_hi = as_s[r_hi * 4 + h];
+-                sfa[i] = (uint32_t)s_lo | ((uint32_t)s_hi << 8);
++                sfa[i] = (uint32_t)as_s[((t & 1) ? r_hi : r_lo) * 4 + h];
+             }
+             #pragma unroll
+             for (int j = 0; j < TN; ++j) {
+@@ -361,7 +359,7 @@ tf_gemm_mxfp8_tc_hcup_mix(
+             uint32_t a1 = *reinterpret_cast<const uint32_t*>(as_q + r_hi * A_ROW_B + k_off);
+             uint32_t a2 = *reinterpret_cast<const uint32_t*>(as_q + r_lo * A_ROW_B + k_off + 16);
+             uint32_t a3 = *reinterpret_cast<const uint32_t*>(as_q + r_hi * A_ROW_B + k_off + 16);
+-            uint32_t sfa = (uint32_t)as_s[r_lo * 4 + h] | ((uint32_t)as_s[r_hi * 4 + h] << 8);
++            uint32_t sfa = (uint32_t)as_s[((t & 1) ? r_hi : r_lo) * 4 + h];
+ 
+             #pragma unroll
+             for (int s = 0; s < 4; ++s) {
+-- 
+2.43.0
+

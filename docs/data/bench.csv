@@ -1,0 +1,38 @@
+mode,suite,concurrency,temp,prompt_tokens,decode_tok_s,agg_tok_s,per_req_tok_s,prefill_tok_s,ttft_s,vram_gib,par,ctx,chunk_solo,notes
+dflash2,math_t0_induction,1,0.0,55,620.3,620.3,620.3,,0.031,23.27,8,65536,4096,carbon-v5-rtx median-of-3 (peak 623.7)
+dflash2,math_t0_bench_rtx_c1,1,0.0,,589.1,574.6,589.1,,0.045,23.27,8,65536,4096,carbon-v5-rtx bench_rtx_c1 (tpr 4.92)
+dflash2,code_t0_bench_rtx_c1,1,0.0,,524.4,504.1,524.4,,0.039,23.27,8,65536,4096,carbon-v5-rtx bench_rtx_c1 (tpr 4.27)
+dflash2,code_t1_bench_rtx_c1,1,1.0,,453.3,438.3,453.3,,0.039,23.27,8,65536,4096,carbon-v5-rtx bench_rtx_c1 (tpr 3.85)
+dflash2,prose_t0_bench_rtx_c1,1,0.0,,249.6,245.3,249.6,,0.039,23.27,8,65536,4096,carbon-v5-rtx bench_rtx_c1 (tpr 2.06)
+dflash2,prose_t1_bench_rtx_c1,1,1.0,,224.6,220.9,224.6,,0.039,23.27,8,65536,4096,carbon-v5-rtx bench_rtx_c1 (tpr 1.88)
+dflash2,code_t0,4,0.0,,,712.6,187.6,,,23.27,8,65536,4096,carbon-v5-rtx
+dflash2,prose_t0,4,0.0,,,424.8,109.3,,,23.27,8,65536,4096,carbon-v5-rtx
+dflash2,code_t0,8,0.0,,,779.3,114.2,,,23.27,8,65536,4096,carbon-v5-rtx
+dflash2,prose_t0,8,0.0,,,600.1,80.0,,,23.27,8,65536,4096,carbon-v5-rtx
+dflash2,prefill_2k,1,0.0,2049,,,,14400,0.144,23.27,8,65536,4096,carbon-v5-rtx cold prefill
+dflash2,prefill_8k,1,0.0,8202,,,,14560,0.568,23.27,8,65536,4096,carbon-v5-rtx cold prefill
+dflash2,prefill_32k,1,0.0,32772,,,,14861,2.218,23.27,8,65536,4096,carbon-v5-rtx cold prefill
+mtp,math_t0,1,0.0,55,335.6,335.6,335.6,,,22.84,12,65536,4096,carbon-v5-rtx median-of-3 (peak 341.9)
+mtp,code_t0,1,0.0,49,302.9,302.9,302.9,,,22.84,12,65536,4096,carbon-v5-rtx median-of-3
+mtp,code_t1,1,1.0,,293.4,293.4,293.4,,,22.84,12,65536,4096,carbon-v5-rtx median-of-3
+mtp,prose_t0,1,0.0,44,263.9,263.9,263.9,,,22.84,12,65536,4096,carbon-v5-rtx median-of-3
+mtp,prose_t1,1,1.0,,237.7,237.7,237.7,,,22.84,12,65536,4096,carbon-v5-rtx median-of-3
+mtp,code_t0,4,0.0,,,614.3,157.8,,,22.84,12,65536,4096,carbon-v5-rtx
+mtp,prose_t0,4,0.0,,,461.6,118.6,,,22.84,12,65536,4096,carbon-v5-rtx
+mtp,code_t0,8,0.0,,,947.7,122.7,,,22.84,12,65536,4096,carbon-v5-rtx
+mtp,prose_t0,8,0.0,,,740.4,95.3,,,22.84,12,65536,4096,carbon-v5-rtx
+mtp,code_t0,12,0.0,,,1204.7,102.8,,,22.84,12,65536,4096,carbon-v5-rtx peak aggregate
+mtp,prose_t0,12,0.0,,,974.6,83.5,,,22.84,12,65536,4096,carbon-v5-rtx
+mtp,prefill_2k,1,0.0,2294,,,,8475,0.271,22.84,12,65536,4096,carbon-v5-rtx cold prefill (incl 4 dec tok)
+mtp,prefill_8k,1,0.0,9654,,,,12807,0.754,22.84,12,65536,4096,carbon-v5-rtx cold prefill
+mtp,prefill_32k,1,0.0,40644,,,,15479,2.626,22.84,12,65536,4096,carbon-v5-rtx cold prefill
+plain,math_t0,1,0.0,55,176.1,176.1,176.1,,,23.49,4,65536,8192,carbon-v5-rtx DECODE_GRAPH=1 (+89% vs baseline)
+plain,code_t0,1,0.0,49,177.0,177.0,177.0,,,23.49,4,65536,8192,carbon-v5-rtx DECODE_GRAPH=1
+plain,code_t1,1,1.0,,176.0,176.0,176.0,,,23.49,4,65536,8192,carbon-v5-rtx DECODE_GRAPH=1
+plain,prose_t0,1,0.0,44,177.0,177.0,177.0,,,23.49,4,65536,8192,carbon-v5-rtx DECODE_GRAPH=1
+plain,prose_t1,1,1.0,,175.5,175.5,175.5,,,23.49,4,65536,8192,carbon-v5-rtx DECODE_GRAPH=1
+plain,code_t0,4,0.0,,,590.7,147.9,,,23.49,4,65536,8192,carbon-v5-rtx
+plain,prose_t0,4,0.0,,,573.3,143.4,,,23.49,4,65536,8192,carbon-v5-rtx
+plain,prefill_2k,1,0.0,2294,,,,12084,0.190,23.49,4,65536,8192,carbon-v5-rtx cold prefill
+plain,prefill_8k,1,0.0,9654,,,,15079,0.640,23.49,4,65536,8192,carbon-v5-rtx cold prefill
+plain,prefill_32k,1,0.0,40644,,,,16322,2.490,23.49,4,65536,8192,carbon-v5-rtx cold prefill

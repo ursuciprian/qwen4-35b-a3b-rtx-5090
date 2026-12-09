@@ -1,0 +1,807 @@
+From f674ffe4729f66f4743b3205268b8a57c3d7a641 Mon Sep 17 00:00:00 2001
+From: Ciprian Ursu <ursuciprian@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:09:13 +0200
+Subject: [PATCH 1/3] flashnext: fast LUT dense-q8 boot, greedy GPU top-k,
+ adaptive MTP throttling, and fused HC MXFP8 quant
+
+---
+ zig/kernels/cuda/flashnext_hc.cu              |  64 +++++++++-
+ zig/src/families/flashnext/cuda_batch.zig     |  10 +-
+ zig/src/families/flashnext/cuda_batch_hc.zig  |  67 +++++++++-
+ .../families/flashnext/cuda_batch_kernels.zig |   7 ++
+ .../families/flashnext/cuda_batch_side.zig    |   8 +-
+ zig/src/families/flashnext/cuda_dense_q8.zig  | 118 +++++++++++++++++-
+ .../families/flashnext/cuda_device_draw.zig   |  59 +++++++--
+ zig/src/families/flashnext/cuda_glue.zig      |  41 ++++++
+ zig/src/families/flashnext/cuda_lanes.zig     |  15 ++-
+ .../families/flashnext/cuda_lanes_draft.zig   |  13 +-
+ zig/src/families/flashnext/cuda_mtp_ops.zig   |   3 +-
+ zig/src/families/flashnext/cuda_mxfp8_tc.zig  |  42 +++++--
+ .../families/flashnext/cuda_shared_split.zig  |   8 +-
+ zig/src/platform/environment.zig              |   1 +
+ zig/src/platform/environment_valid_cases.zig  |   4 +
+ 15 files changed, 410 insertions(+), 50 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index 8d6d363e2..2364e73ad 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -3,6 +3,7 @@
+ // glue.py and qmm.py's arithmetic and bf16 rounding points, the 4-bit dots on mma tiles with K in ascending order.
+ 
+ #include <cuda_bf16.h>
++#include <cuda_fp8.h>
+ #include <stdint.h>
+ 
+ #include "common/fold.cuh"
+@@ -115,16 +116,33 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_slices(const _
+ }
+ 
+ // hc_writeback<MODE> then fn_hc_normalize in one block a row, slices summed and added in their order: the same bits.
+-template <int MODE, int NC, int S>
++template <int MODE, int NC, int S, bool EMIT_Q8 = false>
+ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
+                                                   const float* __restrict__ BR, const __nv_bfloat16* __restrict__ INJ,
+                                                   const float* __restrict__ Y, const float* __restrict__ WTS,
+                                                   const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ NORM,
+-                                                  long long RS, float eps, int TOPK, int SLOTS, int WORLD) {
++                                                  long long RS, float eps, int TOPK, int SLOTS, int WORLD,
++                                                  uint8_t* __restrict__ AQ = nullptr, uint8_t* __restrict__ AS = nullptr, int M = 0) {
+     constexpr int D = NC * 256;
+     __shared__ float red[NC][8][S];
+     __shared__ float rinv[S];
+     const int r = blockIdx.x, warp = threadIdx.x >> 5;
++    if constexpr (EMIT_Q8) {
++        if (r >= M) {
++            constexpr int WIDE = S * D;
++            constexpr int NG = WIDE >> 5;
++            #pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                #pragma unroll
++                for (int s = 0; s < S; ++s) {
++                    const int col = s * D + c * 256 + threadIdx.x;
++                    AQ[static_cast<size_t>(r) * WIDE + col] = 0u;
++                    if ((threadIdx.x & 31) == 0) AS[static_cast<size_t>(r) * NG + (col >> 5)] = 127u;
++                }
++            }
++            return;
++        }
++    }
+     float hv[NC][S];
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) {
+@@ -172,8 +190,29 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
+ #pragma unroll
+         for (int s = 0; s < S; ++s) {
+             const int col = s * D + c * 256 + threadIdx.x;
+-            NORM[static_cast<long long>(r) * S * D + col] =
+-                __float2bfloat16_rn(__fmul_rn(__fmul_rn(hv[c][s], rinv[s]), SCALE[col]));
++            const __nv_bfloat16 bval = __float2bfloat16_rn(__fmul_rn(__fmul_rn(hv[c][s], rinv[s]), SCALE[col]));
++            NORM[static_cast<long long>(r) * S * D + col] = bval;
++            if constexpr (EMIT_Q8) {
++                constexpr int WIDE = S * D;
++                constexpr int NG = WIDE >> 5;
++                const float fv = __bfloat162float(bval);
++                float amax = fabsf(fv);
++                #pragma unroll
++                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++                uint8_t sb = 127u;
++                if (amax > 0.0f) {
++                    int exp;
++                    (void)frexpf(amax, &exp);
++                    int sh = exp - 9;
++                    if (ldexpf(amax, -sh) > 448.0f) sh += 1;
++                    int b = sh + 127;
++                    sb = static_cast<uint8_t>(b < 0 ? 0 : (b > 254 ? 254 : b));
++                }
++                const float inv_s = __uint_as_float(static_cast<uint32_t>(254 - sb) << 23);
++                const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(fv * inv_s, __NV_SATFINITE, __NV_E4M3);
++                AQ[static_cast<size_t>(r) * WIDE + col] = static_cast<uint8_t>(q);
++                if ((threadIdx.x & 31) == 0) AS[static_cast<size_t>(r) * NG + (col >> 5)] = sb;
++            }
+         }
+ }
+ 
+@@ -197,6 +236,23 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices(co
+     hc_writeback_norm<4, TF_FLASHNEXT_NC, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm0_q8(const __nv_bfloat16* H, float* PSS, const float* SCALE, __nv_bfloat16* NORM, float eps,
++    uint8_t* AQ, uint8_t* AS, int M) {
++    hc_writeback_norm<0, TF_FLASHNEXT_NC, 4, true>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, AQ, AS, M);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_moe_q8(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* INJ,
++    const float* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS,
++    uint8_t* AQ, uint8_t* AS, int M) {
++    hc_writeback_norm<2, TF_FLASHNEXT_NC, 4, true>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, AQ, AS, M);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices_q8(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR,
++    const __nv_bfloat16* INJ, long long RS, const float* SCALE, __nv_bfloat16* NORM, float eps, int WORLD,
++    uint8_t* AQ, uint8_t* AS, int M) {
++    hc_writeback_norm<4, TF_FLASHNEXT_NC, 4, true>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD, AQ, AS, M);
++}
++
+ // qmm._qmm_hcdown, block (16 rows, 64 columns, K slice): the slice's normed rows times the down rows, fp32 to PART.
+ extern "C" __global__ void __launch_bounds__(128) fn_hc_down(const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+                                                              const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ NORMED,
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index d4adf00dd..0453854e7 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -198,7 +198,7 @@ pub fn Pass(comptime Tri: type) type {
+             if (hc_w.down.native != null) {
+                 if (std.meta.eql(keep, HcKeep{}) and hc.promptFused(self, hc_w, n)) return tiles.readoutFused(self.tri, self.k, self.stream, self.s, hc_w, r0, n);
+                 try self.tri.hcNormalize(h, pss, hc_w.scale.ptr, norm, eps, n, dims, streams);
+-                return hc.readoutNative(self, hc_w, r0, n);
++                return hc.readoutNative(self, hc_w, r0, n, false);
+             }
+             if (n >= self.k.forms.readout_rows and self.tri.readoutTilesOwned() and std.meta.eql(keep, HcKeep{})) return tiles.readout(self.tri, self.k, self.stream, self.s, hc_w, r0, n);
+             try self.copy(keep.h, h, n * wide * 2);
+@@ -550,8 +550,8 @@ pub fn Pass(comptime Tri: type) type {
+                     try hc.writebackNorm(self, lw.attn_hc, 0, n);
+                     try hc.readoutQ8Decode(self, lw.attn_hc, 0, n);
+                 } else if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
+-                    try hc.writebackNorm(self, lw.attn_hc, 0, n);
+-                    try hc.readoutNative(self, lw.attn_hc, 0, n);
++                    const preq = try hc.writebackNormMaybeQ8(self, lw.attn_hc, 0, n, true);
++                    try hc.readoutNative(self, lw.attn_hc, 0, n, preq);
+                 } else {
+                     try self.writeback(0, n);
+                     try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
+@@ -571,8 +571,8 @@ pub fn Pass(comptime Tri: type) type {
+                     try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                     try hc.readoutQ8Decode(self, lw.mlp_hc, 0, n);
+                 } else if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
+-                    try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+-                    try hc.readoutNative(self, lw.mlp_hc, 0, n);
++                    const preq = try hc.writebackNormSlicesMaybeQ8(self, lw.mlp_hc, n, sl.stride, sl.count);
++                    try hc.readoutNative(self, lw.mlp_hc, 0, n, preq);
+                 } else {
+                     try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                     try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
+diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
+index 03bdcfb0d..ead49e804 100644
+--- a/zig/src/families/flashnext/cuda_batch_hc.zig
++++ b/zig/src/families/flashnext/cuda_batch_hc.zig
+@@ -44,6 +44,12 @@ pub fn promptFused(pass: anytype, hc_w: wt.HcW, n: usize) bool {
+ 
+ /// The pass's pending writeback with hc_w's normalize in the same launch: the normed rows readoutNative reads.
+ pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
++    _ = try writebackNormMaybeQ8(pass, hc_w, r0, n, false);
++}
++
++/// Writeback + normalize, optionally emitting MXFP8 (aq, as) for `hc_w.down` in the same launch.
++/// Returns true iff (tc.aq, tc.as) were populated and readoutNative can skip launchQuant.
++pub fn writebackNormMaybeQ8(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, want_q8: bool) !bool {
+     const s = pass.s;
+     const dummy = s.dummy;
+     const h = s.h + r0 * wide * 2;
+@@ -52,19 +58,68 @@ pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
+     const norm = s.norm + r0 * wide * 2;
+     const rs = pass.rows * dims;
+     const scale = hc_w.scale.ptr;
+-    if (pass.pending == null) return pass.tri.hcWritebackNorm(h, h, pss, dummy, dummy, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 0, 1, 1, 1);
++    const mxfp8_mod = @import("cuda_mxfp8_tc.zig");
++    const q8_mp: ?usize = if (want_q8 and r0 == 0 and pass.tri.own != null and pass.tri.set == null) blk: {
++        const tc = &(pass.k.mxfp8_tc orelse break :blk null);
++        const down = hc_w.down.native orelse break :blk null;
++        _ = tc;
++        break :blk mxfp8_mod.Tc.mPadFor(n, wide, down);
++    } else null;
++    if (q8_mp) |m_pad| {
++        const tc = &pass.k.mxfp8_tc.?;
++        const g = pass.tri.own.?;
++        if (pass.pending == null) {
++            try g.hcWritebackNormQ8(pass.stream, h, h, pss, dummy, dummy, dummy, dummy, scale, norm, eps, rs, n, m_pad, dims, streams, 0, 1, 1, 1, tc.aq.ptr, tc.as.ptr);
++            return true;
++        }
++        pass.pending = null;
++        if (pass.pending_f32) {
++            pass.pending_f32 = false;
++            try g.hcWritebackNormQ8(pass.stream, h, h, pss, s.moe_f32 + r0 * dims * 4, inj, dummy, dummy, scale, norm, eps, rs, n, m_pad, dims, streams, 4, 1, 1, 1, tc.aq.ptr, tc.as.ptr);
++            return true;
++        }
++        const y = s.y + r0 * s.slots * dims * 4;
++        const wts = s.wts + r0 * s.slots * 4;
++        try g.hcWritebackNormQ8(pass.stream, h, h, pss, dummy, inj, y, wts, scale, norm, eps, rs, n, m_pad, dims, streams, 2, s.slots - 1, s.slots, 1, tc.aq.ptr, tc.as.ptr);
++        return true;
++    }
++    if (pass.pending == null) {
++        try pass.tri.hcWritebackNorm(h, h, pss, dummy, dummy, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 0, 1, 1, 1);
++        return false;
++    }
+     pass.pending = null;
+     if (pass.pending_f32) {
+         pass.pending_f32 = false;
+-        return pass.tri.hcWritebackNorm(h, h, pss, s.moe_f32 + r0 * dims * 4, inj, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 4, 1, 1, 1);
++        try pass.tri.hcWritebackNorm(h, h, pss, s.moe_f32 + r0 * dims * 4, inj, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 4, 1, 1, 1);
++        return false;
+     }
+     const y = s.y + r0 * s.slots * dims * 4;
+     const wts = s.wts + r0 * s.slots * 4;
+     try pass.tri.hcWritebackNorm(h, h, pss, dummy, inj, y, wts, scale, norm, eps, rs, n, dims, streams, 2, s.slots - 1, s.slots, 1);
++    return false;
++}
++
++/// Slices writeback + normalize, optionally emitting MXFP8 (aq, as) for `hc_w.down` in the same launch.
++pub fn writebackNormSlicesMaybeQ8(pass: anytype, hc_w: wt.HcW, n: usize, stride: usize, count: usize) !bool {
++    const s = pass.s;
++    const mxfp8_mod = @import("cuda_mxfp8_tc.zig");
++    const q8_mp: ?usize = if (pass.tri.own != null and pass.tri.set == null) blk: {
++        const tc = &(pass.k.mxfp8_tc orelse break :blk null);
++        const down = hc_w.down.native orelse break :blk null;
++        _ = tc;
++        break :blk mxfp8_mod.Tc.mPadFor(n, wide, down);
++    } else null;
++    if (q8_mp) |m_pad| {
++        const tc = &pass.k.mxfp8_tc.?;
++        try pass.tri.own.?.hcWritebackNormQ8(pass.stream, s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, hc_w.scale.ptr, s.norm, eps, stride, n, m_pad, dims, streams, 4, 1, 1, count, tc.aq.ptr, tc.as.ptr);
++        return true;
++    }
++    try pass.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, hc_w.scale.ptr, s.norm, eps, stride, n, dims, streams, 4, 1, 1, count);
++    return false;
+ }
+ 
+ /// A native read-out over rows [r0, r0 + n) whose normed rows are in: down, act and gates, up, the mix.
+-pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
++pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, prequant: bool) !void {
+     const s = pass.s;
+     const inj = s.inj + r0 * streams * 2;
+     const norm = s.norm + r0 * wide * 2;
+@@ -73,7 +128,11 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
+     const down = hc_w.down.native orelse return error.UnexpectedTensor;
+     const up = hc_w.up.native orelse return error.UnexpectedTensor;
+     if (n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor; // one slice within hc_part (hcPartRows)
+-    try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32);
++    if (prequant) {
++        try pass.k.mxfp8_tc.?.runPreQuant(pass.stream, n, down, s.hc_part, .f32);
++    } else {
++        try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32);
++    }
+     const inj_ptr = if (hc_w.has_inj == 1) inj else act;
+     try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+     if (pass.k.mxfp8_tc) |*tc| if (try tc.runHcUpMix(pass.stream, act, norm, n, up, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, dims, streams)) return;
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index ec0e0adfe..52b523d87 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -177,6 +177,13 @@ pub const Kernels = struct {
+         return k.native_lane.matmulOut(s, x, ldx, m, w, y, out, part);
+     }
+ 
++    /// Two projections sharing input `x`: quantizes `x` once when both hit MXFP8 TC, else runs two nativeMatmuls.
++    pub fn nativeMatmulPair(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w0: cuda.qmmf.Weight, y0: u64, w1: cuda.qmmf.Weight, y1: u64, part: u64, out: cuda.qmmf.Out) !void {
++        if (k.mxfp8_tc) |*tc| if (try tc.runPair(s, x, ldx, m, w0, y0, w1, y1, out)) return;
++        try k.nativeMatmul(s, x, ldx, m, w0, y0, part, out);
++        try k.nativeMatmul(s, x, ldx, m, w1, y1, part, out);
++    }
++
+     /// TF_FLASHNEXT_PROFILE=1: each chunk's wall time (synchronized) and its host n-gram gather on stderr.
+     pub fn profile() bool {
+         // the startup check refused every malformed value already, so a plain default stands here
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index 7043f96c4..f277552fe 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -36,8 +36,12 @@ pub const Side = struct {
+ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+     const s = pass.s;
+     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+-    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+-    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    if (comptime @hasDecl(@TypeOf(pass.k.*), "nativeMatmulPair")) {
++        try pass.k.nativeMatmulPair(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    } else {
++        try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
++        try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    }
+     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
+     try down(pass, st, s.shared_act, native, n);
+ }
+diff --git a/zig/src/families/flashnext/cuda_dense_q8.zig b/zig/src/families/flashnext/cuda_dense_q8.zig
+index e337b3b1f..29bfb4837 100644
+--- a/zig/src/families/flashnext/cuda_dense_q8.zig
++++ b/zig/src/families/flashnext/cuda_dense_q8.zig
+@@ -96,6 +96,10 @@ fn part(a: std.mem.Allocator, store: *wt.Store, over: ?*wt.Store, name: []const
+     return rtn(a, t.bytes, t.dim(0), t.dim(1));
+ }
+ 
++fn bfMag(mag: u16) f32 {
++    return @bitCast(@as(u32, mag) << 16);
++}
++
+ fn bfAt(bytes: []const u8, i: usize) f32 {
+     return @bitCast(@as(u32, std.mem.readInt(u16, bytes[2 * i ..][0..2], .little)) << 16);
+ }
+@@ -130,16 +134,93 @@ fn scaleByte(amax: f32) u8 {
+     return @intCast(std.math.clamp(s + 127, 0, 254));
+ }
+ 
++// Lazily built [255][32768]u8 magnitude table (8.0 MiB in BSS): bit-exact with e4m3(ldexp(bfAt, 127 - sb)).
++var lut_storage: [255][32768]u8 = undefined;
++var lut_scale_by_mag: [32768]u8 = undefined;
++var lut_state = std.atomic.Value(u8).init(0); // 0 = uninit, 1 = building, 2 = ready
++
++fn fillLutRange(sb_start: usize, sb_end: usize) void {
++    for (sb_start..sb_end) |sb| {
++        const shift: i32 = 127 - @as(i32, @intCast(sb));
++        const row = &lut_storage[sb];
++        for (0..32768) |m| {
++            row[m] = e4m3(std.math.ldexp(bfMag(@intCast(m)), shift));
++        }
++    }
++}
++
++fn ensureLut() void {
++    if (lut_state.load(.acquire) == 2) return;
++    if (lut_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
++        for (0..32768) |m| lut_scale_by_mag[m] = scaleByte(bfMag(@intCast(m)));
++        const workers = 8;
++        var threads: [workers]std.Thread = undefined;
++        var spawned: usize = 0;
++        const chunk = (255 + workers - 1) / workers;
++        for (0..workers) |t| {
++            const s0 = t * chunk;
++            if (s0 >= 255) break;
++            const s1 = @min(s0 + chunk, 255);
++            threads[spawned] = std.Thread.spawn(.{}, fillLutRange, .{ s0, s1 }) catch {
++                fillLutRange(s0, s1);
++                continue;
++            };
++            spawned += 1;
++        }
++        for (threads[0..spawned]) |th| th.join();
++        lut_state.store(2, .release);
++        return;
++    }
++    while (lut_state.load(.acquire) != 2) std.atomic.spinLoopHint();
++}
++
++fn rtnRange(bf: []const u8, codes: []u8, scales: []u8, b0: usize, b1: usize) void {
++    for (b0..b1) |b| {
++        const base = b * 32;
++        var raw_buf: [32]u16 = undefined;
++        var max_mag: u16 = 0;
++        for (0..32) |i| {
++            const raw = std.mem.readInt(u16, bf[2 * (base + i) ..][0..2], .little);
++            raw_buf[i] = raw;
++            const mag = raw & 0x7fff;
++            if (mag <= 0x7f80 and mag > max_mag) max_mag = mag;
++        }
++        const sb = lut_scale_by_mag[max_mag];
++        scales[b] = sb;
++        const row = &lut_storage[sb];
++        const dst = codes[base..][0..32];
++        for (0..32) |i| {
++            const raw = raw_buf[i];
++            const sign: u8 = @intCast((raw >> 8) & 0x80);
++            dst[i] = sign | row[raw & 0x7fff];
++        }
++    }
++}
++
+ pub fn rtn(a: std.mem.Allocator, bf: []const u8, n: usize, k: usize) !pload.Micro {
++    ensureLut();
+     const codes = try a.alloc(u8, n * k);
+     errdefer a.free(codes);
+     const scales = try a.alloc(u8, n * k / 32);
+-    for (scales, 0..) |*sb, b| {
+-        var amax: f32 = 0;
+-        for (0..32) |i| amax = @max(amax, @abs(bfAt(bf, b * 32 + i)));
+-        sb.* = scaleByte(amax);
+-        const shift: i32 = 127 - @as(i32, sb.*);
+-        for (0..32) |i| codes[b * 32 + i] = e4m3(std.math.ldexp(bfAt(bf, b * 32 + i), shift));
++    const n_blocks = scales.len;
++    const workers: usize = if (n_blocks >= 4096) @min(@as(usize, 8), n_blocks / 2048) else 1;
++    if (workers <= 1) {
++        rtnRange(bf, codes, scales, 0, n_blocks);
++    } else {
++        var threads: [8]std.Thread = undefined;
++        var spawned: usize = 0;
++        const per = (n_blocks + workers - 1) / workers;
++        for (0..workers) |t| {
++            const b0 = t * per;
++            if (b0 >= n_blocks) break;
++            const b1 = @min(b0 + per, n_blocks);
++            threads[spawned] = std.Thread.spawn(.{}, rtnRange, .{ bf, codes, scales, b0, b1 }) catch {
++                rtnRange(bf, codes, scales, b0, b1);
++                continue;
++            };
++            spawned += 1;
++        }
++        for (threads[0..spawned]) |th| th.join();
+     }
+     return .{ .n = n, .k = k, .codes = codes, .scales = scales };
+ }
+@@ -158,3 +239,28 @@ test "dense q8 round to nearest" {
+     try std.testing.expectEqual(@as(u8, 117), scaleByte(0.4));
+     for (0..0x7f) |c| try std.testing.expectEqual(@as(u8, @intCast(c)), e4m3(e4m3Value(@intCast(c))));
+ }
++
++test "dense q8 lut rtn matches scalar reference over all 65,536 bf16 bit patterns" {
++    const a = std.testing.allocator;
++    const total: usize = 65536;
++    const bf2 = try a.alloc(u8, total * 4);
++    defer a.free(bf2);
++    for (0..total) |i| std.mem.writeInt(u16, bf2[2 * i ..][0..2], @intCast(i), .little);
++    for (0..total) |i| {
++        const v: u16 = @intCast((i * 131 + 17) & 0xffff);
++        std.mem.writeInt(u16, bf2[total * 2 + 2 * i ..][0..2], v, .little);
++    }
++    var got = try rtn(a, bf2, 2048, 64);
++    defer got.deinit(a);
++    for (got.scales, 0..) |sb, b| {
++        var amax: f32 = 0;
++        for (0..32) |i| amax = @max(amax, @abs(bfAt(bf2, b * 32 + i)));
++        const exp_sb = scaleByte(amax);
++        try std.testing.expectEqual(exp_sb, sb);
++        const shift: i32 = 127 - @as(i32, exp_sb);
++        for (0..32) |i| {
++            const exp_q = e4m3(std.math.ldexp(bfAt(bf2, b * 32 + i), shift));
++            try std.testing.expectEqual(exp_q, got.codes[b * 32 + i]);
++        }
++    }
++}
+diff --git a/zig/src/families/flashnext/cuda_device_draw.zig b/zig/src/families/flashnext/cuda_device_draw.zig
+index 4cb49423a..74c40f1d7 100644
+--- a/zig/src/families/flashnext/cuda_device_draw.zig
++++ b/zig/src/families/flashnext/cuda_device_draw.zig
+@@ -34,18 +34,50 @@ pub const Draw = struct {
+     }
+ };
+ 
+-/// The shared top_k of rows whose rules all draw from candidates without a mask, else null: the host draw.
++/// The shared top_k of unmasked greedy and/or top_k-sampled rows, else null: the host draw.
++/// Greedy rows mix freely with any single sampled top_k (argmax over a top-K superset is exact);
++/// all-greedy batches return k=1.
+ pub fn sharedK(sms: []const ?mtp.Sampling, masks: []const []const u32) ?usize {
+     if (!on() or sms.len == 0 or sms.len > rows_max) return null;
+     var k: usize = 0;
+     for (sms, masks) |sm, mask| {
+-        if (mask.len != 0 or !mtp.isSampled(sm) or !draw.usable(sm.?)) return null;
++        if (mask.len != 0) return null;
++        if (!mtp.isSampled(sm)) continue;
++        if (!draw.usable(sm.?)) return null;
+         if (k == 0) k = sm.?.top_k else if (k != sm.?.top_k) return null;
+     }
+-    return k;
++    return if (k == 0) 1 else k;
+ }
+ 
+-/// Candidates of `n` rows of `scores`; row r's draw at positions[r] into out[r], or null where drawTopk refused it.
++/// Exact argmax over a row's top-K candidates, breaking ties toward the lowest column ID; null on non-finite/bad row.
++pub fn argmaxTopk(vals: []const u16, cols: []const i32) ?u32 {
++    if (vals.len == 0 or vals.len != cols.len) return null;
++    var best_val: f64 = -std.math.inf(f64);
++    var best_col: u32 = std.math.maxInt(u32);
++    var have = false;
++    for (vals, cols) |b, c| {
++        if (c < 0 or c >= vocab) return null;
++        const v = mtp.promote(b);
++        if (!std.math.isFinite(v)) return null;
++        const col: u32 = @intCast(c);
++        if (!have or v > best_val or (v == best_val and col < best_col)) {
++            best_val = v;
++            best_col = col;
++            have = true;
++        }
++    }
++    return if (have) best_col else null;
++}
++
++fn pickRow(gpa: std.mem.Allocator, vals: []const u16, cols: []const i32, position: u64, sm: ?mtp.Sampling) !?u32 {
++    if (!mtp.isSampled(sm)) return argmaxTopk(vals, cols);
++    return draw.drawTopk(gpa, vals, cols, null, position, sm.?) catch |err| switch (err) {
++        error.ProposalNonfinite => null,
++        else => return err,
++    };
++}
++
++/// Candidates of `n` rows of `scores`; row r's draw at positions[r] into out[r], or null where drawTopk/argmax refused it.
+ pub fn rowsCompact(d: *Draw, h2: *const @import("cuda_head2.zig").Head2, st: cuda.Stream, gpa: std.mem.Allocator, k: usize, sms: []const ?mtp.Sampling, positions: []const u64, out: []?u32) !void {
+     const n = sms.len;
+     try h2.topkCompact(st, n, k, d.buf.ptr, d.buf.ptr + cols_at);
+@@ -54,10 +86,7 @@ pub fn rowsCompact(d: *Draw, h2: *const @import("cuda_head2.zig").Head2, st: cud
+     const cols: []i32 = @alignCast(std.mem.bytesAsSlice(i32, d.host[cols_at..][0 .. n * k * 4]));
+     try cuda.memory.download(st.d, d.buf.ptr, std.mem.sliceAsBytes(vals));
+     try cuda.memory.download(st.d, d.buf.ptr + cols_at, std.mem.sliceAsBytes(cols));
+-    for (0..n) |r| out[r] = draw.drawTopk(gpa, vals[r * k ..][0..k], cols[r * k ..][0..k], null, positions[r], sms[r].?) catch |err| switch (err) {
+-        error.ProposalNonfinite => null,
+-        else => return err,
+-    };
++    for (0..n) |r| out[r] = try pickRow(gpa, vals[r * k ..][0..k], cols[r * k ..][0..k], positions[r], sms[r]);
+ }
+ 
+ pub fn rows(d: *Draw, st: cuda.Stream, gpa: std.mem.Allocator, scores: u64, k: usize, sms: []const ?mtp.Sampling, positions: []const u64, out: []?u32) !void {
+@@ -75,8 +104,14 @@ pub fn rows(d: *Draw, st: cuda.Stream, gpa: std.mem.Allocator, scores: u64, k: u
+     const cols: []i32 = @alignCast(std.mem.bytesAsSlice(i32, d.host[cols_at..][0 .. n * k * 4]));
+     try cuda.memory.download(st.d, d.buf.ptr, std.mem.sliceAsBytes(vals));
+     try cuda.memory.download(st.d, d.buf.ptr + cols_at, std.mem.sliceAsBytes(cols));
+-    for (0..n) |r| out[r] = draw.drawTopk(gpa, vals[r * k ..][0..k], cols[r * k ..][0..k], null, positions[r], sms[r].?) catch |err| switch (err) {
+-        error.ProposalNonfinite => null,
+-        else => return err,
+-    };
++    for (0..n) |r| out[r] = try pickRow(gpa, vals[r * k ..][0..k], cols[r * k ..][0..k], positions[r], sms[r]);
++}
++
++test "device draw argmaxTopk tie-breaks lowest column and rejects bad rows" {
++    const bf_one: u16 = 0x3f80;
++    const bf_two: u16 = 0x4000;
++    const bf_nan: u16 = 0x7fc0;
++    try std.testing.expectEqual(@as(?u32, 7), argmaxTopk(&.{ bf_one, bf_two, bf_two }, &.{ 1, 99, 7 }));
++    try std.testing.expectEqual(@as(?u32, null), argmaxTopk(&.{ bf_two }, &.{-1}));
++    try std.testing.expectEqual(@as(?u32, null), argmaxTopk(&.{ bf_one, bf_nan }, &.{ 1, 2 }));
+ }
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index ee3ee4984..aa71f8442 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -39,6 +39,9 @@ const Fns = struct {
+     wbn0: cuda.Function,
+     wbn_moe: cuda.Function,
+     wbn_slices: cuda.Function,
++    wbn0_q8: cuda.Function,
++    wbn_moe_q8: cuda.Function,
++    wbn_slices_q8: cuda.Function,
+     tap: cuda.Function, // fn_tap_rows: a drafter's tap of the streams into its ring
+     normalize: cuda.Function,
+     normalize_cols: cuda.Function, // fn_hc_normalize's bits over 256-column slices (dims a multiple of 256)
+@@ -160,6 +163,9 @@ pub const Glue = struct {
+             .wbn0 = try g.hc.function("fn_hc_writeback_norm0"),
+             .wbn_moe = try g.hc.function("fn_hc_writeback_norm_moe"),
+             .wbn_slices = try g.hc.function("fn_hc_writeback_norm_slices"),
++            .wbn0_q8 = try g.hc.function("fn_hc_writeback_norm0_q8"),
++            .wbn_moe_q8 = try g.hc.function("fn_hc_writeback_norm_moe_q8"),
++            .wbn_slices_q8 = try g.hc.function("fn_hc_writeback_norm_slices_q8"),
+             .tap = try g.hc.function("fn_tap_rows"),
+             .normalize = try g.hc.function("fn_hc_normalize"),
+             .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
+@@ -545,6 +551,41 @@ pub const Glue = struct {
+         }
+     }
+ 
++    /// Fused writeback + normalize + MXFP8 (aq, as) quantization in one launch (grid.x = m_pad).
++    pub fn hcWritebackNormQ8(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, scale: u64, norm: u64, eps: f32, rs: usize, rows: usize, m_pad: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize, aq: u64, as: u64) !void {
++        if (dims != wt.dims or streams != 4) return error.RowShape;
++        var a: cuda.Args = .{};
++        const grid: [3]usize = .{ m_pad, 1, 1 };
++        switch (mode) {
++            0 => {
++                ptrs(&a, &.{ h, pss, scale, norm });
++                a.add(eps);
++                ptrs(&a, &.{ aq, as });
++                ints(&a, &.{rows});
++                try go(g.f.wbn0_q8, s, grid, 256, 0, &a);
++            },
++            2 => {
++                ptrs(&a, &.{ h, hout, pss, inj, y, wts, scale, norm });
++                a.add(eps);
++                ints(&a, &.{ topk, slots });
++                ptrs(&a, &.{ aq, as });
++                ints(&a, &.{rows});
++                try go(g.f.wbn_moe_q8, s, grid, 256, 0, &a);
++            },
++            4 => {
++                ptrs(&a, &.{ h, hout, pss, branch, inj });
++                a.add(@as(i64, @intCast(rs)));
++                ptrs(&a, &.{ scale, norm });
++                a.add(eps);
++                ints(&a, &.{world});
++                ptrs(&a, &.{ aq, as });
++                ints(&a, &.{rows});
++                try go(g.f.wbn_slices_q8, s, grid, 256, 0, &a);
++            },
++            else => return error.RowShape,
++        }
++    }
++
+     /// Mode 0: the streams' sums; 2: the MoE slots (fp32 y and weights) written back; 4: `world` fp32 K slices.
+     pub fn hcWriteback(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize) !void {
+         if (dims % 256 != 0 or streams > 8) return error.RowShape;
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 7a33eaca7..b52ed10a2 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -556,9 +556,16 @@ pub fn Namespace(comptime Tri: type) type {
+             if (self.head == null) return error.NoDraftHead;
+             defer lanes_draft.depthLog(self, requests);
+             const rule = lanes_draft.rule(self, requests.len);
+-            // a shared round's chains: their heads in one pass a step (the drafts each would get alone)
+-            var batched: [mtp_ops.max_lanes]bool = @splat(false);
+-            if (lanes_draft.batchHeads() and requests.len > 1 and requests.len <= mtp_ops.max_lanes) try lanes_draft.batched(self, requests, &batched);
++            // a shared round's chains: their heads in batched passes of up to mtp_ops.max_lanes (even past 16 streams)
++            var batched: [round_streams]bool = @splat(false);
++            if (lanes_draft.batchHeads() and requests.len > 1 and requests.len <= round_streams) {
++                var at: usize = 0;
++                while (at < requests.len) : (at += mtp_ops.max_lanes) {
++                    const n = @min(mtp_ops.max_lanes, requests.len - at);
++                    if (n > 1) try lanes_draft.batched(self, requests[at..][0..n], requests.len, batched[at..][0..n]);
++                }
++            }
++            const throttle = requests.len > lanes_draft.mtpMaxLanes();
+             for (requests, 0..) |r, ri| {
+                 if (ri < batched.len and batched[ri]) continue;
+                 if (r.lanes != null) return error.TreesNotBuilt;
+@@ -570,7 +577,7 @@ pub fn Namespace(comptime Tri: type) type {
+                 }
+                 if (r.position != l.seq.fed + 1) return error.PositionMismatch;
+                 // the window's rows past the cache's room cannot run: fewer drafts there
+-                const count = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), l.seq.cap - l.seq.fed - 1);
++                const count = if (throttle) 0 else @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), l.seq.cap - l.seq.fed - 1);
+                 if (r.rows) |path| {
+                     for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
+                     if (r.follow.len < path.len) return error.PositionMismatch;
+diff --git a/zig/src/families/flashnext/cuda_lanes_draft.zig b/zig/src/families/flashnext/cuda_lanes_draft.zig
+index c6bdd8287..ef4952e79 100644
+--- a/zig/src/families/flashnext/cuda_lanes_draft.zig
++++ b/zig/src/families/flashnext/cuda_lanes_draft.zig
+@@ -41,9 +41,16 @@ fn wideStreams() usize {
+     return @import("sys").environment.read(usize, "TF_FLASHNEXT_GREEDY_WIDE", default_wide) catch default_wide;
+ }
+ 
++/// TF_FLASHNEXT_MTP_MAX_LANES: streams drafting together up to which the head proposes tokens (above: absorb-only).
++pub const default_mtp_max_lanes: usize = 32;
++pub fn mtpMaxLanes() usize {
++    return @import("sys").environment.read(usize, "TF_FLASHNEXT_MTP_MAX_LANES", default_mtp_max_lanes) catch default_mtp_max_lanes;
++}
++
+ /// Requests without trees or media drafted together: draftFn's rollbacks, one head pass a step; `done` marks them.
+-pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !void {
+-    const rl = rule(self, requests.len);
++pub fn batched(self: anytype, requests: []const be.DraftRequest, total_width: usize, done: []bool) !void {
++    const rl = rule(self, total_width);
++    const throttle = total_width > mtpMaxLanes();
+     var ds: [mtp_ops.max_lanes]*mtp.Draft = undefined;
+     var nexts: [mtp_ops.max_lanes][]const u32 = undefined;
+     var firsts: [mtp_ops.max_lanes][1]u32 = undefined;
+@@ -70,7 +77,7 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !
+         }
+         if (r.position != l.seq.fed + 1) return error.PositionMismatch;
+         const room = l.seq.cap - l.seq.fed - 1;
+-        counts[n] = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rl.greedy)), room);
++        counts[n] = if (throttle) 0 else @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rl.greedy)), room);
+         if (r.rows) |path| {
+             nexts[n] = r.follow[0..path.len];
+             rows[n] = d.streams.ptr;
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index da41ddfef..cb4af632e 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -371,6 +371,7 @@ pub fn Ops(comptime Tri: type) type {
+         /// Whether an n-row window keeps a rollback; with a log its control word goes to the device (full: flushed).
+         fn lateBefore(o: Self, seq: *prompt.Seq, d: *Draft, n: usize) !bool {
+             if (d.log == null) return n > 1;
++            if (n == 1 and d.pending > 0) try o.flushLate(seq, d);
+             if (d.pending + n > batch.late_rows) try o.flushLate(seq, d);
+             if (n == 1 and d.pending == 0) return false;
+             try o.lateCtl(d);
+@@ -529,13 +530,13 @@ pub fn draftMany(o: anytype, ds: []const *Draft, nexts: []const []const u32, row
+             d.drafted = 0;
+         }
+     }
+-    try o.forwardHeadMany(ds, nexts, rows, true);
+     var act: [max_lanes]usize = undefined;
+     var n_act: usize = 0;
+     for (counts, 0..) |c, i| if (c > 0) {
+         act[n_act] = i;
+         n_act += 1;
+     };
++    try o.forwardHeadMany(ds, nexts, rows, n_act > 0);
+     var stops: [max_lanes]mtp.Stop = undefined;
+     for (stops[0..ds.len], confidences) |*st, c| st.* = .{ .c = c };
+     var j: usize = 0;
+diff --git a/zig/src/families/flashnext/cuda_mxfp8_tc.zig b/zig/src/families/flashnext/cuda_mxfp8_tc.zig
+index a09afd739..7d73f0a1c 100644
+--- a/zig/src/families/flashnext/cuda_mxfp8_tc.zig
++++ b/zig/src/families/flashnext/cuda_mxfp8_tc.zig
+@@ -71,17 +71,20 @@ pub const Tc = struct {
+         }, s, &qa);
+     }
+ 
+-    /// Returns true if handled via sm_12x W8A8 MXFP8 TC GEMM; false to fall back to qmmf.
+-    pub fn run(tc: *const Tc, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, out: cuda.qmmf.Out) !bool {
+-        if (w.mode != .mxfp8 or m < 64 or ldx != w.k or w.k % 64 != 0 or w.npad % 64 != 0) return false;
++    pub fn mPadFor(m: usize, ldx: usize, w: cuda.qmmf.Weight) ?usize {
++        if (w.mode != .mxfp8 or m < 64 or ldx != w.k or w.k % 64 != 0 or w.npad % 64 != 0) return null;
+         const use_128 = (m >= 128 and w.npad % 128 == 0 and w.n >= 512);
+         const bm: usize = if (use_128) 128 else 64;
+-        const bn: usize = if (use_128) 128 else 64;
+         const m_pad = (m + bm - 1) / bm * bm;
+-        if (m_pad * w.k > max_elems) return false;
+-
+-        try tc.launchQuant(s, x, m, m_pad, w.k);
++        if (m_pad * w.k > max_elems) return null;
++        return m_pad;
++    }
+ 
++    fn launchGemm(tc: *const Tc, s: cuda.Stream, m: usize, w: cuda.qmmf.Weight, y: u64, out: cuda.qmmf.Out) !void {
++        const use_128 = (m >= 128 and w.npad % 128 == 0 and w.n >= 512);
++        const bm: usize = if (use_128) 128 else 64;
++        const bn: usize = if (use_128) 128 else 64;
++        const m_pad = (m + bm - 1) / bm * bm;
+         const tiles_m = m_pad / bm;
+         const tiles_n = (w.n + bn - 1) / bn;
+         var ga: cuda.Args = .{};
+@@ -103,6 +106,31 @@ pub const Tc = struct {
+             .block = .{ .x = if (use_128) 256 else 128, .y = 1, .z = 1 },
+             .shared = if (use_128) smem_128 else smem_64,
+         }, s, &ga);
++    }
++
++    /// Returns true if handled via sm_12x W8A8 MXFP8 TC GEMM; false to fall back to qmmf.
++    pub fn run(tc: *const Tc, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, out: cuda.qmmf.Out) !bool {
++        const m_pad = mPadFor(m, ldx, w) orelse return false;
++        try tc.launchQuant(s, x, m, m_pad, w.k);
++        try tc.launchGemm(s, m, w, y, out);
++        return true;
++    }
++
++    /// Launches GEMM reusing (tc.aq, tc.as) already populated for `mPadFor(m, w.k, w)`.
++    pub fn runPreQuant(tc: *const Tc, s: cuda.Stream, m: usize, w: cuda.qmmf.Weight, y: u64, out: cuda.qmmf.Out) !void {
++        try tc.launchGemm(s, m, w, y, out);
++    }
++
++    /// Quantizes `x` once and runs two MXFP8 GEMMs sharing the same input when both are eligible.
++    pub fn runPair(tc: *const Tc, s: cuda.Stream, x: u64, ldx: usize, m: usize, w0: cuda.qmmf.Weight, y0: u64, w1: cuda.qmmf.Weight, y1: u64, out: cuda.qmmf.Out) !bool {
++        const mp0 = mPadFor(m, ldx, w0) orelse return false;
++        const mp1 = mPadFor(m, ldx, w1) orelse return false;
++        if (w0.k != w1.k) return false;
++        const m_pad = @max(mp0, mp1);
++        if (m_pad * w0.k > max_elems) return false;
++        try tc.launchQuant(s, x, m, m_pad, w0.k);
++        try tc.launchGemm(s, m, w0, y0, out);
++        try tc.launchGemm(s, m, w1, y1, out);
+         return true;
+     }
+ 
+diff --git a/zig/src/families/flashnext/cuda_shared_split.zig b/zig/src/families/flashnext/cuda_shared_split.zig
+index 632b0c50e..3d4ad86fe 100644
+--- a/zig/src/families/flashnext/cuda_shared_split.zig
++++ b/zig/src/families/flashnext/cuda_shared_split.zig
+@@ -9,8 +9,12 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+     const dims = wt.dims;
+     const glue = self.tri.own orelse return error.NativeGlueRequired;
+     const width = if (native.split_shared) native.shared_width / 2 else native.shared_width;
+-    try self.k.nativeMatmul(self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+-    try self.k.nativeMatmul(self.stream, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    if (comptime @hasDecl(@TypeOf(self.k.*), "nativeMatmulPair")) {
++        try self.k.nativeMatmulPair(self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    } else {
++        try self.k.nativeMatmul(self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
++        try self.k.nativeMatmul(self.stream, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    }
+     try glue.sharedSwiGLU(self.stream, s.shared_gate, s.shared_up, s.shared_act, n, width);
+     var input = s.shared_act;
+     if (native.split_shared) {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 9fffc802b..d6fdc4b2b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -322,6 +322,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_DRAFTS", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 6; clamped to 1 through 15)" },
+     .{ .name = "TF_FLASHNEXT_DRAFTS_GREEDY", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 8; clamped to 1 through 15)" },
+     .{ .name = "TF_FLASHNEXT_GREEDY_WIDE", .scope = .flashnext, .kind = .size, .forms = "a whole round width from 0 to the native size maximum (default 4)" },
++    .{ .name = "TF_FLASHNEXT_MTP_MAX_LANES", .scope = .flashnext, .kind = .u32, .min = 0, .max = 64, .forms = "streams drafting together up to which the head proposes tokens, 0 to 64 (default 32)" },
+     .{ .name = "TF_FLASHNEXT_WINDOW_ROWS", .scope = .flashnext, .kind = .size, .forms = "a whole row count from 0 to the native size maximum (default the shared round's rows; capped by them)" },
+     .{ .name = "TF_FLASHNEXT_TAP", .scope = .flashnext, .kind = .size, .forms = "0 through 6 (default 6): a drafter's tap as the streams' mean, their sum, stream 0 to 3, or the next read-out's mixed row" },
+     .{ .name = "TF_FLASHNEXT_WINDOW_CHECK", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 runs the boot copy-window self-check; default 0)" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index a79ae361a..c0731cd53 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -464,6 +464,10 @@ pub const valid = [_]Case{
+     .{ .name = "TF_FLASHNEXT_CHUNK_SOLO", .raw = "0", .n = 0 },
+     .{ .name = "TF_FLASHNEXT_CHUNK_SOLO", .raw = "8192", .n = 8192 },
+     .{ .name = "TF_FLASHNEXT_CHUNK_SOLO", .raw = "16384", .n = 16384 },
++    .{ .name = "TF_FLASHNEXT_MTP_MAX_LANES", .raw = "0", .n = 0 },
++    .{ .name = "TF_FLASHNEXT_MTP_MAX_LANES", .raw = "20", .n = 20 },
++    .{ .name = "TF_FLASHNEXT_MTP_MAX_LANES", .raw = "32", .n = 32 },
++    .{ .name = "TF_FLASHNEXT_MTP_MAX_LANES", .raw = "64", .n = 64 },
+     .{ .name = "TF_FLASHNEXT_SPLIT_DENSE", .raw = "0", .n = 0 },
+     .{ .name = "TF_FLASHNEXT_SPLIT_DENSE", .raw = "1", .n = 1 },
+     .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .raw = "0", .n = 0 },
+-- 
+2.43.0
+
